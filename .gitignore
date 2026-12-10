@@ -1,0 +1,24 @@
+# Build outputs & portable release archives
+dist/
+release/
+native/build/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.zip
+
+# Third-party upstream source checkout (fetch via git clone / build script)
+vendor/
+
+# IDE & OS temporary files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+*.log

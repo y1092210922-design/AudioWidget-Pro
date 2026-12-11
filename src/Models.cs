@@ -28,6 +28,15 @@ namespace AudioWidgetPro
         public string GameModePreset { get; set; }     // 游戏模式绑定预设名（默认内置「瓦」，可在游戏面板自由切换）
         public string GameModeDeviceId { get; set; }   // 游戏模式指定输出设备 ID（空 = 自动识别耳机）
         public bool GameModeAutoUnmuteMic { get; set; } // 进游戏模式是否自动取消静音开麦
+        public bool GameModeCleanBg { get; set; }      // 进游戏模式是否顺手清理后台残留
+        public List<GameCompanionApp> GameModeCompanions { get; set; } // 通用游戏伴侣联动启动列表（默认空，零硬编码）
+        public bool GameModeCloseCompanionsOnExit { get; set; } // 退游后是否自动关闭伴侣程序（默认 false 保持运行）
+        public bool BgHunterEnabled { get; set; }      // 全自动定时猎手开关（默认开启）
+        public int BgHunterGraceSeconds { get; set; }  // 关窗残留宽限秒数（30 / 60 / 180）
+        public string BgEntryStyle { get; set; }       // "badge"（顶栏微图标角标，默认） | "bar"（按需浮现灵动条）
+        public List<string> BgAlwaysKill { get; set; } // 必杀名单（小写无 .exe 进程名）
+        public List<string> BgWhitelist { get; set; }  // 用户永久白名单（小写无 .exe 进程名）
+        public bool HasV32BgDefaults { get; set; }     // v3.2 后台猎手默认配置初始化标记
         public bool AutoValorant { get; set; }
         public bool TopMost { get; set; }
         public bool EnableSpectrum { get; set; }
@@ -51,6 +60,15 @@ namespace AudioWidgetPro
             GameModePreset = "\u74e6";
             GameModeDeviceId = "";
             GameModeAutoUnmuteMic = true;
+            GameModeCleanBg = true;
+            GameModeCompanions = new List<GameCompanionApp>();
+            GameModeCloseCompanionsOnExit = false;
+            BgHunterEnabled = true;
+            BgHunterGraceSeconds = 30;
+            BgEntryStyle = "badge";
+            BgAlwaysKill = new List<string>();
+            BgWhitelist = new List<string>();
+            HasV32BgDefaults = true;
             AutoValorant = true;
             TopMost = false;
             EnableSpectrum = true;
@@ -66,6 +84,13 @@ namespace AudioWidgetPro
             DevicePresets["laptop"] = "General";
             DevicePresets["oppo"] = "Music";
         }
+    }
+
+    public class GameCompanionApp
+    {
+        public string Name { get; set; }
+        public string ExePath { get; set; }
+        public string ProcessName { get; set; }
     }
 
     public class AudioDeviceInfo
@@ -230,6 +255,27 @@ namespace AudioWidgetPro
             if (!cfg.DevicePresets.ContainsKey("speaker")) cfg.DevicePresets["speaker"] = "General";
             if (!cfg.DevicePresets.ContainsKey("laptop")) cfg.DevicePresets["laptop"] = "General";
             if (!cfg.DevicePresets.ContainsKey("oppo")) cfg.DevicePresets["oppo"] = "Music";
+
+            if (!cfg.HasV32BgDefaults)
+            {
+                cfg.BgHunterEnabled = true;
+                cfg.BgHunterGraceSeconds = 30;
+                cfg.BgEntryStyle = "badge";
+                cfg.GameModeCleanBg = true;
+                cfg.GameModeCloseCompanionsOnExit = false;
+                cfg.HasV32BgDefaults = true;
+            }
+            if (cfg.BgHunterGraceSeconds != 30 && cfg.BgHunterGraceSeconds != 60 && cfg.BgHunterGraceSeconds != 180)
+            {
+                cfg.BgHunterGraceSeconds = 30;
+            }
+            if (cfg.BgEntryStyle != "badge" && cfg.BgEntryStyle != "bar")
+            {
+                cfg.BgEntryStyle = "badge";
+            }
+            if (cfg.BgAlwaysKill == null) cfg.BgAlwaysKill = new List<string>();
+            if (cfg.BgWhitelist == null) cfg.BgWhitelist = new List<string>();
+            if (cfg.GameModeCompanions == null) cfg.GameModeCompanions = new List<GameCompanionApp>();
         }
 
         public static void Save(AppConfig cfg)

@@ -18,6 +18,7 @@ $sources = @(
     (Join-Path $srcDir 'CoreAudioEngine.cs'),
     (Join-Path $srcDir 'FxSoundBridge.cs'),
     (Join-Path $srcDir 'SystemIntegrations.cs'),
+    (Join-Path $srcDir 'BackgroundHunter.cs'),
     (Join-Path $srcDir 'MainWindow.cs'),
     (Join-Path $srcDir 'Program.cs')
 )

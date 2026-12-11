@@ -36,6 +36,7 @@ namespace AudioWidgetPro
         private readonly CoreAudioEngine _audio;
         private readonly FxSoundBridge _fx;
         private readonly SmtcBridge _smtc;
+        private readonly BackgroundHunter _bgHunter;
 
         private IntPtr _hwnd = IntPtr.Zero;
         private WinForms.NotifyIcon _trayIcon;
@@ -119,9 +120,12 @@ namespace AudioWidgetPro
         private DispatcherTimer _spectrumTimer;
         private DispatcherTimer _fxEngineTimer;
         private DispatcherTimer _syncTimer;
+        private DispatcherTimer _bgTimer;
         private DispatcherTimer _toastTimer;
         private DispatcherTimer _bootTimer;
         private int _bootTries = 0;
+        private BgScanResult _lastBgScan = new BgScanResult();
+        private bool _bgBusy = false;
 
         // 20 柱实时频谱（内置引擎 10 段真 FFT 频谱插值 + 逐进程电平门控 + 静默自适应降频）
         private const int BarCount = 20;
@@ -151,7 +155,17 @@ namespace AudioWidgetPro
         private Ellipse _statusDot;
         private TextBlock _statusText;
         private Border _valBadge;
+        private Grid _bgHeaderWrap;
+        private Button _bgHeaderBtn;
+        private System.Windows.Shapes.Path _bgHeaderIcon;
+        private Border _bgHeaderBadge;
+        private TextBlock _bgHeaderBadgeText;
         private Border _gripBar;
+        private Border _bgDynamicBar;
+        private Ellipse _bgDynamicPulse;
+        private TextBlock _bgDynamicText;
+        private TextBlock _bgDynamicMbText;
+        private Button _bgDynamicCleanBtn;
         private Border _toastBanner;
         private TextBlock _toastText;
 
@@ -185,9 +199,23 @@ namespace AudioWidgetPro
 
         private Border _drawerPanel;
         private Border _tabBarBorder;
-        private Button _tabMixerBtn, _tabFxBtn, _tabLookBtn;
-        private StackPanel _paneMixer, _paneFx, _paneLook;
+        private Button _tabMixerBtn, _tabFxBtn, _tabBgBtn, _tabLookBtn;
+        private StackPanel _paneMixer, _paneFx, _paneBg, _paneLook;
         private StackPanel _sessionsHost;
+
+        // 后台残留清理页 UI 引用（纯手动精准清理，绝不背着用户自动杀进程）
+        private Border _bgTopCabin;
+        private TextBlock _bgStatMain;
+        private TextBlock _bgStatSub;
+        private Button _bgRescanBtn;
+        private Button _bgKillAllBtn;
+        private Button _bgStyleBadgeBtn;
+        private Button _bgStyleBarBtn;
+        private StackPanel _bgListHost;
+        private Button _bgRulesToggleBtn;
+        private Border _bgRulesCabin;
+        private WrapPanel _bgWhitelistWrap;
+        private bool _bgRulesOpen = false;
         private Button _fxPowerBtn;
         private Button _fxTuneToggleBtn;
         private WrapPanel _presetWrap;
@@ -219,8 +247,10 @@ namespace AudioWidgetPro
         private Border _gameCfgCabin;
         private WrapPanel _gamePresetWrap;
         private WrapPanel _gameDeviceWrap;
-        private Button _gameMicAutoBtn;
-        private Button _gameMicKeepBtn;
+        private Button _gameMicToggleBtn;
+        private Button _gameCleanToggleBtn;
+        private Button _gameCompExitToggleBtn;
+        private WrapPanel _gameCompanionsWrap;
         private bool _gameCfgOpen = false;
 
         // 外观页：质感预设 + 浓度/模糊双滑块分组舱 + 底板/主色
@@ -240,6 +270,7 @@ namespace AudioWidgetPro
         private Button _topMostBtn;
 
         private readonly SolidColorBrush _accentSliderBrush = new SolidColorBrush(Color.FromRgb(242, 246, 252));
+        private readonly SolidColorBrush _scrollThumbBrush = new SolidColorBrush(Color.FromArgb(118, 255, 255, 255));
         private static ControlTemplate _appleSliderTpl;
 
         private class TileRefs
@@ -259,6 +290,7 @@ namespace AudioWidgetPro
             _audio = new CoreAudioEngine();
             _fx = new FxSoundBridge();
             _smtc = new SmtcBridge();
+            _bgHunter = new BackgroundHunter();
 
             _activeDeviceId = _cfg.CurrentDeviceId ?? "";
             _lastWallpaperSig = Win11Native.GetWallpaperSignature();
@@ -527,6 +559,65 @@ namespace AudioWidgetPro
             };
             rightHeader.Children.Add(_valBadge);
 
+            // 方案 2（默认）：顶栏极简圆形闪电微图标 + 残留角标（单击一键清杀，右键直达「后台」页）
+            _bgHeaderWrap = new Grid
+            {
+                Width = 24,
+                Height = 24,
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _bgHeaderIcon = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(IconLibrary.Bolt),
+                Fill = Brushes.White,
+                Stretch = Stretch.Uniform,
+                Width = 11.5,
+                Height = 11.5
+            };
+            _bgHeaderBtn = MakeRoundedButton(_bgHeaderIcon, 11, new Thickness(0));
+            _bgHeaderBtn.Width = 22;
+            _bgHeaderBtn.Height = 22;
+            _bgHeaderBtn.HorizontalAlignment = HorizontalAlignment.Center;
+            _bgHeaderBtn.VerticalAlignment = VerticalAlignment.Center;
+            _bgHeaderBtn.ToolTip = "后台残留清理：左键一键清杀，右键查看后台详情";
+            _bgHeaderBtn.Click += delegate { RunManualCleanAll(); };
+            _bgHeaderBtn.MouseRightButtonUp += delegate (object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                OpenDrawerToTab("bg");
+            };
+            _bgHeaderWrap.Children.Add(_bgHeaderBtn);
+
+            _bgHeaderBadgeText = new TextBlock
+            {
+                Text = "0",
+                Foreground = Brushes.White,
+                FontFamily = MonoFont,
+                FontSize = 8.5,
+                FontWeight = FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _bgHeaderBadge = new Border
+            {
+                MinWidth = 13,
+                Height = 13,
+                CornerRadius = new CornerRadius(6.5),
+                Padding = new Thickness(3, 0, 3, 0),
+                Background = new SolidColorBrush(Color.FromArgb(236, 225, 29, 72)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255)),
+                BorderThickness = new Thickness(0.9),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -2, -2, 0),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = _bgHeaderBadgeText
+            };
+            _bgHeaderWrap.Children.Add(_bgHeaderBadge);
+            rightHeader.Children.Add(_bgHeaderWrap);
+
             _gripBar = new Border
             {
                 Width = 24,
@@ -561,6 +652,72 @@ namespace AudioWidgetPro
             };
             _toastBanner.Child = _toastText;
             mainStack.Children.Add(_toastBanner);
+
+            // --- 方案 1（可选切换）：按需浮现灵动清理条（平时 0 元素，抓到残留才浮出，清完自动隐身） ---
+            _bgDynamicBar = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(10, 5, 6, 5),
+                Margin = new Thickness(0, 0, 0, 9),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Visibility = Visibility.Collapsed
+            };
+            var dynGrid = new Grid();
+            dynGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            dynGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            dynGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _bgDynamicPulse = new Ellipse
+            {
+                Width = 6.5,
+                Height = 6.5,
+                Fill = new SolidColorBrush(Color.FromRgb(251, 191, 36)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            };
+            Grid.SetColumn(_bgDynamicPulse, 0);
+            dynGrid.Children.Add(_bgDynamicPulse);
+
+            var dynTextWrap = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _bgDynamicText = new TextBlock
+            {
+                Text = "0 组后台残留",
+                FontFamily = UiFont,
+                FontSize = 10.8,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _bgDynamicMbText = new TextBlock
+            {
+                Text = "",
+                FontFamily = MonoFont,
+                FontSize = 10,
+                Opacity = 0.72,
+                Margin = new Thickness(5, 0.5, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            dynTextWrap.Children.Add(_bgDynamicText);
+            dynTextWrap.Children.Add(_bgDynamicMbText);
+            dynTextWrap.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                OpenDrawerToTab("bg");
+            };
+            Grid.SetColumn(dynTextWrap, 1);
+            dynGrid.Children.Add(dynTextWrap);
+
+            _bgDynamicCleanBtn = CreatePillChip("一键清", delegate { RunManualCleanAll(); });
+            _bgDynamicCleanBtn.Padding = new Thickness(9, 2.5, 9, 2.5);
+            Grid.SetColumn(_bgDynamicCleanBtn, 2);
+            dynGrid.Children.Add(_bgDynamicCleanBtn);
+
+            _bgDynamicBar.Child = dynGrid;
+            mainStack.Children.Add(_bgDynamicBar);
 
             // --- Layer 0: 顶部多声音源跟手轮播媒体舱（Canvas 承载水平轨道，彻底修复第 2 张空白 Bug！） ---
             _mediaBox = new Border
@@ -816,15 +973,19 @@ namespace AudioWidgetPro
             tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             _tabMixerBtn = CreateTabButton("分应用", delegate { SwitchDrawerTab("mixer"); });
             _tabFxBtn = CreateTabButton("音效", delegate { SwitchDrawerTab("fx"); });
+            _tabBgBtn = CreateTabButton("后台", delegate { SwitchDrawerTab("bg"); });
             _tabLookBtn = CreateTabButton("外观", delegate { SwitchDrawerTab("look"); });
             Grid.SetColumn(_tabMixerBtn, 0);
             Grid.SetColumn(_tabFxBtn, 1);
-            Grid.SetColumn(_tabLookBtn, 2);
+            Grid.SetColumn(_tabBgBtn, 2);
+            Grid.SetColumn(_tabLookBtn, 3);
             tabGrid.Children.Add(_tabMixerBtn);
             tabGrid.Children.Add(_tabFxBtn);
+            tabGrid.Children.Add(_tabBgBtn);
             tabGrid.Children.Add(_tabLookBtn);
             _tabBarBorder.Child = tabGrid;
             drawerStack.Children.Add(_tabBarBorder);
@@ -1183,14 +1344,15 @@ namespace AudioWidgetPro
             var gameStack = new StackPanel();
             gameStack.Children.Add(new TextBlock
             {
-                Text = "绑定游戏预设（含自建预设）",
+                Text = "绑定游戏预设（滚轮翻看全部）",
                 FontFamily = UiFont,
                 FontSize = 10,
                 Opacity = 0.72,
-                Margin = new Thickness(0, 0, 0, 5)
+                Margin = new Thickness(0, 0, 0, 4)
             });
-            _gamePresetWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 7) };
-            gameStack.Children.Add(_gamePresetWrap);
+            _gamePresetWrap = new WrapPanel();
+            var gamePresetScroll = CreateMacScrollViewer(_gamePresetWrap, 62, new Thickness(0, 0, 0, 6));
+            gameStack.Children.Add(gamePresetScroll);
 
             gameStack.Children.Add(new TextBlock
             {
@@ -1198,49 +1360,206 @@ namespace AudioWidgetPro
                 FontFamily = UiFont,
                 FontSize = 10,
                 Opacity = 0.72,
-                Margin = new Thickness(0, 0, 0, 5)
+                Margin = new Thickness(0, 0, 0, 4)
             });
-            _gameDeviceWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 7) };
+            _gameDeviceWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
             gameStack.Children.Add(_gameDeviceWrap);
 
-            var micCfgRow = new Grid();
-            micCfgRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            micCfgRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            micCfgRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
-            micCfgRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            micCfgRow.Children.Add(new TextBlock
+            // 通用游戏伴侣联动启动（支持任意程序，如 Pavise / 加速器 / 语音等）
+            gameStack.Children.Add(new TextBlock
             {
-                Text = "进入时麦克风",
+                Text = "联动启动伴侣（进游自动开 · 豁免清理）",
                 FontFamily = UiFont,
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Opacity = 0.80
+                FontSize = 10,
+                Opacity = 0.72,
+                Margin = new Thickness(0, 0, 0, 4)
             });
-            _gameMicAutoBtn = CreatePillChip("自动开麦", delegate
+            _gameCompanionsWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            gameStack.Children.Add(_gameCompanionsWrap);
+
+            // 3 项二元开关合并为紧凑 1 行三颗点按反转胶囊
+            var gameSwitchGrid = new Grid { Margin = new Thickness(0, 1, 0, 0) };
+            gameSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gameSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+            gameSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gameSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+            gameSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _gameMicToggleBtn = CreatePillChip("自动开麦", delegate
             {
-                _cfg.GameModeAutoUnmuteMic = true;
+                _cfg.GameModeAutoUnmuteMic = !_cfg.GameModeAutoUnmuteMic;
                 ConfigStore.Save(_cfg);
                 RefreshGameCfgPanel();
                 UpdateGamePresetLabels();
-                ShowToast("游戏模式：进入时自动开麦");
+                ShowToast(_cfg.GameModeAutoUnmuteMic ? "游戏模式：进入时自动开麦" : "游戏模式：进入时保持麦克风原状");
             });
-            Grid.SetColumn(_gameMicAutoBtn, 1);
-            micCfgRow.Children.Add(_gameMicAutoBtn);
-            _gameMicKeepBtn = CreatePillChip("保持原状", delegate
+            _gameMicToggleBtn.Padding = new Thickness(4, 4, 4, 4);
+            _gameMicToggleBtn.ToolTip = "亮起：进游戏自动取消麦克风静音；暗态：保持原状";
+            Grid.SetColumn(_gameMicToggleBtn, 0);
+            gameSwitchGrid.Children.Add(_gameMicToggleBtn);
+
+            _gameCleanToggleBtn = CreatePillChip("进游清后台", delegate
             {
-                _cfg.GameModeAutoUnmuteMic = false;
+                _cfg.GameModeCleanBg = !_cfg.GameModeCleanBg;
                 ConfigStore.Save(_cfg);
                 RefreshGameCfgPanel();
                 UpdateGamePresetLabels();
-                ShowToast("游戏模式：进入时不改动麦克风状态");
+                ShowToast(_cfg.GameModeCleanBg ? "游戏模式：进入时顺手清理后台残留" : "游戏模式：进入时不清理后台");
             });
-            Grid.SetColumn(_gameMicKeepBtn, 3);
-            micCfgRow.Children.Add(_gameMicKeepBtn);
-            gameStack.Children.Add(micCfgRow);
+            _gameCleanToggleBtn.Padding = new Thickness(4, 4, 4, 4);
+            _gameCleanToggleBtn.ToolTip = "亮起：切入游戏模式时顺手清理无窗后台残留";
+            Grid.SetColumn(_gameCleanToggleBtn, 2);
+            gameSwitchGrid.Children.Add(_gameCleanToggleBtn);
+
+            _gameCompExitToggleBtn = CreatePillChip("退游关伴侣", delegate
+            {
+                _cfg.GameModeCloseCompanionsOnExit = !_cfg.GameModeCloseCompanionsOnExit;
+                ConfigStore.Save(_cfg);
+                RefreshGameCfgPanel();
+                ShowToast(_cfg.GameModeCloseCompanionsOnExit ? "退游后自动关闭已绑定的伴侣程序" : "退游后伴侣程序保持运行");
+            });
+            _gameCompExitToggleBtn.Padding = new Thickness(4, 4, 4, 4);
+            _gameCompExitToggleBtn.ToolTip = "暗态（默认）：退游后伴侣保持运行；亮起：退游自动关闭伴侣";
+            Grid.SetColumn(_gameCompExitToggleBtn, 4);
+            gameSwitchGrid.Children.Add(_gameCompExitToggleBtn);
+
+            gameStack.Children.Add(gameSwitchGrid);
 
             _gameCfgCabin.Child = gameStack;
             _paneFx.Children.Add(_gameCfgCabin);
             drawerStack.Children.Add(_paneFx);
+
+            // Tab C: 后台残留清理（纯手动精准清理，只展示只能在任务管理器看到的残留缓存）
+            _paneBg = new StackPanel { Visibility = Visibility.Collapsed };
+
+            _bgTopCabin = new Border
+            {
+                CornerRadius = new CornerRadius(13),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(0, 0, 0, 7),
+                BorderThickness = new Thickness(1)
+            };
+            var bgTopGrid = new Grid();
+            bgTopGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bgTopGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            bgTopGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+            bgTopGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var bgStatStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _bgStatMain = new TextBlock
+            {
+                Text = "后台很干净",
+                FontFamily = UiFontBold,
+                FontSize = 11.2,
+                FontWeight = FontWeights.SemiBold
+            };
+            _bgStatSub = new TextBlock
+            {
+                Text = "未发现无窗残留缓存",
+                FontFamily = MonoFont,
+                FontSize = 9.5,
+                Opacity = 0.72,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            bgStatStack.Children.Add(_bgStatMain);
+            bgStatStack.Children.Add(_bgStatSub);
+            Grid.SetColumn(bgStatStack, 0);
+            bgTopGrid.Children.Add(bgStatStack);
+
+            _bgRescanBtn = CreatePillChip("刷新", delegate
+            {
+                RunBgScan();
+                RefreshBgDrawerUi();
+                ShowToast("已重新扫描后台残留");
+            });
+            _bgRescanBtn.ToolTip = "立即重新扫描只能在任务管理器看到的无窗残留";
+            Grid.SetColumn(_bgRescanBtn, 1);
+            bgTopGrid.Children.Add(_bgRescanBtn);
+
+            _bgKillAllBtn = CreatePillChip("全清", delegate { RunManualCleanAll(); });
+            _bgKillAllBtn.ToolTip = "手动一键结束当前列表内全部普通权限后台残留（白名单/发声/游戏伴侣豁免）";
+            Grid.SetColumn(_bgKillAllBtn, 3);
+            bgTopGrid.Children.Add(_bgKillAllBtn);
+
+            _bgTopCabin.Child = bgTopGrid;
+            _paneBg.Children.Add(_bgTopCabin);
+
+            // 残留列表容器（带最大高度限制 + macOS 3px 极细药丸滚动条）
+            _bgListHost = new StackPanel();
+            var bgScroll = CreateMacScrollViewer(_bgListHost, 196, new Thickness(0, 0, 0, 7));
+            _paneBg.Children.Add(bgScroll);
+
+            // 入口形态切换行（默认方案 2 顶栏角标 / 可一键切方案 1 灵动条）
+            var bgEntryRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            bgEntryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bgEntryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            bgEntryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+            bgEntryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            bgEntryRow.Children.Add(new TextBlock
+            {
+                Text = "主卡入口样式",
+                FontFamily = UiFont,
+                FontSize = 10.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = 0.78
+            });
+            _bgStyleBadgeBtn = CreatePillChip("顶栏角标", delegate
+            {
+                _cfg.BgEntryStyle = "badge";
+                ConfigStore.Save(_cfg);
+                UpdateBgIndicators();
+                RefreshDrawerControls();
+                ShowToast("已切为顶栏极简角标（高度固定）");
+            });
+            Grid.SetColumn(_bgStyleBadgeBtn, 1);
+            bgEntryRow.Children.Add(_bgStyleBadgeBtn);
+
+            _bgStyleBarBtn = CreatePillChip("灵动条", delegate
+            {
+                _cfg.BgEntryStyle = "bar";
+                ConfigStore.Save(_cfg);
+                UpdateBgIndicators();
+                RefreshDrawerControls();
+                ShowToast("已切为按需浮现灵动条（有残留才显示）");
+            });
+            Grid.SetColumn(_bgStyleBarBtn, 3);
+            bgEntryRow.Children.Add(_bgStyleBarBtn);
+            _paneBg.Children.Add(bgEntryRow);
+
+            // 行内可折叠「永久白名单」管理栏
+            _bgRulesToggleBtn = MakeRoundedButton(null, 10, new Thickness(9, 5, 9, 5));
+            _bgRulesToggleBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            _bgRulesToggleBtn.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            _bgRulesToggleBtn.Click += delegate
+            {
+                _bgRulesOpen = !_bgRulesOpen;
+                RefreshBgRulesPanel();
+            };
+            _paneBg.Children.Add(_bgRulesToggleBtn);
+
+            _bgRulesCabin = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(8, 7, 8, 7),
+                Margin = new Thickness(0, 5, 0, 0),
+                BorderThickness = new Thickness(1),
+                Visibility = Visibility.Collapsed
+            };
+            var rulesStack = new StackPanel();
+            rulesStack.Children.Add(new TextBlock
+            {
+                Text = "永久白名单（点击胶囊移出）",
+                FontFamily = UiFont,
+                FontSize = 9.8,
+                Opacity = 0.72,
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            _bgWhitelistWrap = new WrapPanel();
+            rulesStack.Children.Add(_bgWhitelistWrap);
+            _bgRulesCabin.Child = rulesStack;
+            _paneBg.Children.Add(_bgRulesCabin);
+
+            drawerStack.Children.Add(_paneBg);
 
             // Tab C: 外观（紧凑玻璃质感分组舱：3 预设 + 浓度/模糊独立双滑块 + 主题色盘 + 默认设置）
             _paneLook = new StackPanel { Visibility = Visibility.Collapsed };
@@ -2046,6 +2365,65 @@ namespace AudioWidgetPro
             return b;
         }
 
+        private ScrollViewer CreateMacScrollViewer(UIElement content, double maxHeight, Thickness margin)
+        {
+            var sv = new ScrollViewer
+            {
+                MaxHeight = maxHeight,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Margin = margin,
+                Content = content
+            };
+
+            // macOS 3px 极细半透明圆角悬浮药丸滚动条（纯 XAML ControlTemplate，去灰轨道、去上下箭头）
+            const string sbTplXaml =
+                "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type ScrollBar}'>" +
+                "<Grid Background='Transparent' SnapsToDevicePixels='True'>" +
+                "<Track x:Name='PART_Track' IsDirectionReversed='True'>" +
+                "<Track.DecreaseRepeatButton>" +
+                "<RepeatButton Command='ScrollBar.PageUpCommand' Opacity='0' Focusable='False'/>" +
+                "</Track.DecreaseRepeatButton>" +
+                "<Track.Thumb>" +
+                "<Thumb MinHeight='18'>" +
+                "<Thumb.Template>" +
+                "<ControlTemplate TargetType='{x:Type Thumb}'>" +
+                "<Border Width='3' CornerRadius='1.5' HorizontalAlignment='Center' " +
+                "Background='{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type ScrollBar}}}'/>" +
+                "</ControlTemplate>" +
+                "</Thumb.Template>" +
+                "</Thumb>" +
+                "</Track.Thumb>" +
+                "<Track.IncreaseRepeatButton>" +
+                "<RepeatButton Command='ScrollBar.PageDownCommand' Opacity='0' Focusable='False'/>" +
+                "</Track.IncreaseRepeatButton>" +
+                "</Track>" +
+                "</Grid>" +
+                "</ControlTemplate>";
+
+            var sbTpl = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(sbTplXaml);
+            var sbStyle = new Style(typeof(System.Windows.Controls.Primitives.ScrollBar));
+            sbStyle.Setters.Add(new Setter(FrameworkElement.WidthProperty, 5.0));
+            sbStyle.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 5.0));
+            sbStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(2, 2, 0, 2)));
+            sbStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+            sbStyle.Setters.Add(new Setter(Control.ForegroundProperty, _scrollThumbBrush));
+            sbStyle.Setters.Add(new Setter(Control.TemplateProperty, sbTpl));
+            sv.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = sbStyle;
+
+            // 拦截滚轮，防止翻列表时冒泡误调主音量
+            sv.PreviewMouseWheel += delegate (object s, MouseWheelEventArgs e)
+            {
+                if (sv.ScrollableHeight > 0.5)
+                {
+                    sv.ScrollToVerticalOffset(sv.VerticalOffset - e.Delta * 0.35);
+                    e.Handled = true;
+                }
+            };
+            return sv;
+        }
+
         private Button MakeRoundedButton(object content, double radius, Thickness padding)
         {
             var btn = new Button
@@ -2282,11 +2660,41 @@ namespace AudioWidgetPro
                 _gameCfgCabin.Background = new SolidColorBrush(isLight ? Color.FromArgb(115, 255, 255, 255) : Color.FromArgb(46, 0, 0, 0));
                 _gameCfgCabin.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(44, 255, 255, 255));
             }
+            if (_bgHeaderBtn != null)
+            {
+                _bgHeaderBtn.Background = new SolidColorBrush(isLight ? Color.FromArgb(128, 255, 255, 255) : Color.FromArgb(40, 255, 255, 255));
+                _bgHeaderBtn.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(190, 255, 255, 255) : Color.FromArgb(88, 255, 255, 255));
+                if (_bgHeaderIcon != null) _bgHeaderIcon.Fill = fg;
+            }
+            if (_bgDynamicBar != null)
+            {
+                _bgDynamicBar.Background = new SolidColorBrush(isLight ? Color.FromArgb(145, 255, 255, 255) : Color.FromArgb(88, 15, 23, 42));
+                _bgDynamicBar.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(195, 255, 255, 255) : Color.FromArgb(86, 255, 255, 255));
+                if (_bgDynamicText != null) _bgDynamicText.Foreground = fg;
+                if (_bgDynamicMbText != null) _bgDynamicMbText.Foreground = fg;
+            }
+            if (_bgTopCabin != null)
+            {
+                _bgTopCabin.Background = new SolidColorBrush(isLight ? Color.FromArgb(115, 255, 255, 255) : Color.FromArgb(46, 0, 0, 0));
+                _bgTopCabin.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(44, 255, 255, 255));
+            }
+            if (_bgRulesToggleBtn != null)
+            {
+                _bgRulesToggleBtn.Background = new SolidColorBrush(isLight ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(42, 0, 0, 0));
+                _bgRulesToggleBtn.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(150, 255, 255, 255) : Color.FromArgb(38, 255, 255, 255));
+                _bgRulesToggleBtn.Foreground = fg;
+            }
+            if (_bgRulesCabin != null)
+            {
+                _bgRulesCabin.Background = new SolidColorBrush(isLight ? Color.FromArgb(115, 255, 255, 255) : Color.FromArgb(46, 0, 0, 0));
+                _bgRulesCabin.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(165, 255, 255, 255) : Color.FromArgb(44, 255, 255, 255));
+            }
 
             _drawerBtn.Foreground = fg;
             _drawerArrowPath.Fill = fg;
             _drawerBtn.Background = new SolidColorBrush(isLight ? Color.FromArgb(152, 255, 255, 255) : Color.FromArgb(38, 255, 255, 255));
             _drawerBtn.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(220, 255, 255, 255) : Color.FromArgb(72, 255, 255, 255));
+            _scrollThumbBrush.Color = isLight ? Color.FromArgb(92, 15, 23, 42) : Color.FromArgb(118, 255, 255, 255);
 
             UpdateWallpaperGlassViewbox();
             UpdateTilesVisual();
@@ -2296,7 +2704,9 @@ namespace AudioWidgetPro
             RefreshDrawerControls();
             RebuildSwatchesUi();
             RebuildMediaTrackSlides(true);
+            UpdateBgIndicators();
             if (_drawerOpen && _activeTab == "mixer") RefreshAppMixerUi();
+            if (_drawerOpen && _activeTab == "bg") RefreshBgDrawerUi();
         }
 
         private static Brush CreateGlassCellBorderBrush(bool isLight)
@@ -3126,8 +3536,91 @@ namespace AudioWidgetPro
                 _gameDeviceWrap.Children.Add(dbtn);
             }
 
-            StyleAccentChip(_gameMicAutoBtn, _cfg.GameModeAutoUnmuteMic, accBg, accFg, normalBg, normalFg);
-            StyleAccentChip(_gameMicKeepBtn, !_cfg.GameModeAutoUnmuteMic, accBg, accFg, normalBg, normalFg);
+            if (_gameMicToggleBtn != null)
+            {
+                StyleAccentChip(_gameMicToggleBtn, _cfg.GameModeAutoUnmuteMic, accBg, accFg, normalBg, normalFg);
+            }
+            if (_gameCleanToggleBtn != null)
+            {
+                StyleAccentChip(_gameCleanToggleBtn, _cfg.GameModeCleanBg, accBg, accFg, normalBg, normalFg);
+            }
+            if (_gameCompExitToggleBtn != null)
+            {
+                StyleAccentChip(_gameCompExitToggleBtn, _cfg.GameModeCloseCompanionsOnExit, accBg, accFg, normalBg, normalFg);
+            }
+            if (_gameCompanionsWrap != null)
+            {
+                _gameCompanionsWrap.Children.Clear();
+                if (_cfg.GameModeCompanions == null) _cfg.GameModeCompanions = new List<GameCompanionApp>();
+                for (int ci = 0; ci < _cfg.GameModeCompanions.Count; ci++)
+                {
+                    var capComp = _cfg.GameModeCompanions[ci];
+                    if (capComp == null) continue;
+                    string label = !string.IsNullOrEmpty(capComp.Name) ? capComp.Name : BackgroundHunter.NormalizeProcName(capComp.ExePath);
+                    var cbtn = CreatePillChip(label + " ×", delegate
+                    {
+                        _cfg.GameModeCompanions.Remove(capComp);
+                        ConfigStore.Save(_cfg);
+                        RefreshGameCfgPanel();
+                        ShowToast("已移出游戏联动：" + label);
+                    });
+                    cbtn.Margin = new Thickness(0, 0, 5, 5);
+                    cbtn.ToolTip = "点击移出联动启动 · 路径：" + (capComp.ExePath ?? "");
+                    StyleAccentChip(cbtn, true, accBg, accFg, normalBg, normalFg);
+                    _gameCompanionsWrap.Children.Add(cbtn);
+                }
+
+                var addCompBtn = CreatePillChip("+ 添加程序", delegate { AddGameCompanionDialog(); });
+                addCompBtn.Margin = new Thickness(0, 0, 5, 5);
+                addCompBtn.ToolTip = "选择任意 .exe 或桌面快捷方式（如 Pavise / 加速器 / 语音）进游戏自动启动";
+                StyleAccentChip(addCompBtn, false, accBg, accFg, normalBg, normalFg);
+                _gameCompanionsWrap.Children.Add(addCompBtn);
+            }
+        }
+
+        private void AddGameCompanionDialog()
+        {
+            try
+            {
+                var dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "选择进游戏时自动启动的伴侣程序（支持快捷方式）",
+                    Filter = "程序或快捷方式 (*.exe;*.lnk)|*.exe;*.lnk|所有文件 (*.*)|*.*",
+                    DereferenceLinks = true,
+                    CheckFileExists = true
+                };
+                if (dlg.ShowDialog() == true && !string.IsNullOrEmpty(dlg.FileName))
+                {
+                    string exePath = dlg.FileName;
+                    string procName = BackgroundHunter.NormalizeProcName(exePath);
+                    string dispName = System.IO.Path.GetFileNameWithoutExtension(exePath);
+                    if (_cfg.GameModeCompanions == null) _cfg.GameModeCompanions = new List<GameCompanionApp>();
+
+                    bool exists = _cfg.GameModeCompanions.Any(x =>
+                        x != null && string.Equals(x.ExePath, exePath, StringComparison.OrdinalIgnoreCase));
+                    if (!exists)
+                    {
+                        _cfg.GameModeCompanions.Add(new GameCompanionApp
+                        {
+                            Name = dispName,
+                            ExePath = exePath,
+                            ProcessName = procName
+                        });
+                        ConfigStore.Save(_cfg);
+                        RefreshGameCfgPanel();
+                        RunBgScan();
+                        ShowToast("已添加游戏伴侣「" + dispName + "」（自动免清理）");
+                    }
+                    else
+                    {
+                        ShowToast("「" + dispName + "」已在联动启动列表中");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("添加游戏伴侣失败: " + ex.Message);
+            }
         }
 
         private void TriggerValorantMode(bool fromAutoDetect)
@@ -3162,10 +3655,40 @@ namespace AudioWidgetPro
                 UpdateMicVisual();
             }
             SwitchToDevice(hp, false, true);
+
+            // 游戏模式联动 1：顺手清理当前后台残留（伴侣与出声软件自动豁免）
+            string extraNote = "";
+            if (_cfg.GameModeCleanBg)
+            {
+                try
+                {
+                    var scan = _bgHunter.ScanBackgroundResidues(_cfg, CollectActiveAudioProcNames());
+                    var kr = _bgHunter.KillAllGroups(scan.Groups);
+                    _lastBgScan = _bgHunter.ScanBackgroundResidues(_cfg, CollectActiveAudioProcNames());
+                    UpdateBgIndicators();
+                    if (_drawerOpen && _activeTab == "bg") RefreshBgDrawerUi();
+                    if (kr.KilledGroups > 0)
+                    {
+                        extraNote += " · 清 " + kr.KilledGroups + " 组(" + kr.FreedMb + "MB)";
+                    }
+                }
+                catch (Exception ex) { Logger.Write("游戏模式清后台异常: " + ex.Message); }
+            }
+
+            // 游戏模式联动 2：自动启动通用游戏伴侣程序（如 Pavise / 加速器 / 语音）
+            if (_cfg.GameModeCompanions != null && _cfg.GameModeCompanions.Count > 0)
+            {
+                var launched = BackgroundHunter.LaunchCompanions(_cfg.GameModeCompanions);
+                if (launched.Count > 0)
+                {
+                    extraNote += " · 已启 " + string.Join("/", launched.Take(2).ToArray());
+                }
+            }
+
             string micNote = _cfg.GameModeAutoUnmuteMic ? " + 开麦" : "";
             ShowToast(fromAutoDetect
-                ? ("检测到游戏启动：已切 " + hp.ShortName + " + " + gamePreset + micNote)
-                : ("游戏模式就绪：" + hp.ShortName + " + " + gamePreset + micNote));
+                ? ("检测到游戏启动：" + hp.ShortName + " + " + gamePreset + micNote + extraNote)
+                : ("游戏模式就绪：" + hp.ShortName + " + " + gamePreset + micNote + extraNote));
         }
 
         private void ToggleFxPowerAsync()
@@ -3565,13 +4088,28 @@ namespace AudioWidgetPro
             if (op == null) return;
         }
 
+        private void OpenDrawerToTab(string tab)
+        {
+            if (!_drawerOpen)
+            {
+                ToggleDrawer();
+            }
+            SwitchDrawerTab(tab);
+        }
+
         private void SwitchDrawerTab(string tab)
         {
             _activeTab = tab;
             _paneMixer.Visibility = (tab == "mixer") ? Visibility.Visible : Visibility.Collapsed;
             _paneFx.Visibility = (tab == "fx") ? Visibility.Visible : Visibility.Collapsed;
+            if (_paneBg != null) _paneBg.Visibility = (tab == "bg") ? Visibility.Visible : Visibility.Collapsed;
             _paneLook.Visibility = (tab == "look") ? Visibility.Visible : Visibility.Collapsed;
             if (tab == "mixer") RefreshAppMixerUi();
+            if (tab == "bg")
+            {
+                RunBgScan();
+                RefreshBgDrawerUi();
+            }
             RefreshDrawerControls();
             var op = Dispatcher.BeginInvoke(new Action(delegate
             {
@@ -3838,7 +4376,27 @@ namespace AudioWidgetPro
 
             StyleTab(_tabMixerBtn, _activeTab == "mixer");
             StyleTab(_tabFxBtn, _activeTab == "fx");
+            if (_tabBgBtn != null) StyleTab(_tabBgBtn, _activeTab == "bg");
             StyleTab(_tabLookBtn, _activeTab == "look");
+
+            if (_bgRescanBtn != null)
+            {
+                StyleAccentChip(_bgRescanBtn, false, accBg, darkTxt, normalBg, normalFg);
+            }
+            if (_bgKillAllBtn != null)
+            {
+                StyleAccentChip(_bgKillAllBtn, _lastBgScan != null && _lastBgScan.Groups.Count > 0, accBg, darkTxt, normalBg, normalFg);
+            }
+            if (_bgDynamicCleanBtn != null)
+            {
+                StyleAccentChip(_bgDynamicCleanBtn, true, accBg, darkTxt, normalBg, normalFg);
+            }
+            if (_bgStyleBadgeBtn != null && _bgStyleBarBtn != null)
+            {
+                bool isBar = (_cfg.BgEntryStyle == "bar");
+                StyleAccentChip(_bgStyleBadgeBtn, !isBar, accBg, darkTxt, normalBg, normalFg);
+                StyleAccentChip(_bgStyleBarBtn, isBar, accBg, darkTxt, normalBg, normalFg);
+            }
 
             _fxPowerBtn.Content = new TextBlock { Text = _fxPower ? "已开启" : "已直通", FontFamily = UiFont, FontSize = 11, FontWeight = FontWeights.Normal };
             _fxPowerBtn.Background = _fxPower ? accBg : normalBg;
@@ -3953,6 +4511,441 @@ namespace AudioWidgetPro
             btn.BorderBrush = active ? Brushes.Transparent : new SolidColorBrush(Color.FromArgb(42, 255, 255, 255));
         }
 
+        // ============================================================
+        // 后台残留猎手：3 秒轻量巡检 + 方案 1/2 入口同步 + 抽屉详单
+        // ============================================================
+        private static readonly Color[] BgBadgePalette = new Color[]
+        {
+            Color.FromRgb(2, 132, 199),
+            Color.FromRgb(225, 29, 72),
+            Color.FromRgb(71, 85, 105),
+            Color.FromRgb(124, 58, 237),
+            Color.FromRgb(5, 150, 105),
+            Color.FromRgb(217, 119, 6)
+        };
+
+        private static Color PickBadgeColor(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return BgBadgePalette[0];
+            int h = 0;
+            for (int i = 0; i < key.Length; i++) h = (h * 31) + key[i];
+            return BgBadgePalette[Math.Abs(h) % BgBadgePalette.Length];
+        }
+
+        private HashSet<string> CollectActiveAudioProcNames()
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DateTime now = DateTime.UtcNow;
+            foreach (var kv in _latestPeakByProc)
+            {
+                if (kv.Value > 0.0015f) set.Add(kv.Key);
+            }
+            foreach (var kv in _lastSoundByProc)
+            {
+                if ((now - kv.Value).TotalSeconds < 8.0) set.Add(kv.Key);
+            }
+            return set;
+        }
+
+        private void OnBgTimerTick(object sender, EventArgs e)
+        {
+            if (_fullscreenSleeping || _bgBusy) return;
+            RunBgScan();
+        }
+
+        private void RunBgScan()
+        {
+            if (_bgBusy) return;
+            _bgBusy = true;
+            try
+            {
+                var res = _bgHunter.ScanBackgroundResidues(_cfg, CollectActiveAudioProcNames());
+                _lastBgScan = res;
+                UpdateBgIndicators();
+
+                if (_drawerOpen && _activeTab == "bg" && Mouse.LeftButton != MouseButtonState.Pressed)
+                {
+                    RefreshBgDrawerUi();
+                }
+            }
+            catch { }
+            finally
+            {
+                _bgBusy = false;
+            }
+        }
+
+        private void UpdateBgIndicators()
+        {
+            int cnt = (_lastBgScan != null && _lastBgScan.Groups != null) ? _lastBgScan.Groups.Count : 0;
+            int mb = (_lastBgScan != null) ? _lastBgScan.TotalMemoryMb : 0;
+            bool isBar = (_cfg.BgEntryStyle == "bar");
+
+            if (_bgHeaderWrap != null)
+            {
+                _bgHeaderWrap.Visibility = isBar ? Visibility.Collapsed : Visibility.Visible;
+                if (_bgHeaderBadge != null)
+                {
+                    _bgHeaderBadge.Visibility = (cnt > 0) ? Visibility.Visible : Visibility.Collapsed;
+                    if (_bgHeaderBadgeText != null) _bgHeaderBadgeText.Text = (cnt > 99) ? "99" : cnt.ToString();
+                }
+                if (_bgHeaderBtn != null)
+                {
+                    _bgHeaderBtn.Opacity = (cnt > 0) ? 1.0 : 0.62;
+                    _bgHeaderBtn.ToolTip = (cnt > 0)
+                        ? ("发现 " + cnt + " 组后台残留（共 " + mb + " MB）\n左键一键清杀 · 右键打开后台详单")
+                        : "当前无后台残留 · 右键打开后台清理页";
+                }
+            }
+
+            if (_bgDynamicBar != null)
+            {
+                bool showBar = isBar && cnt > 0;
+                bool changed = (_bgDynamicBar.Visibility == Visibility.Visible) != showBar;
+                _bgDynamicBar.Visibility = showBar ? Visibility.Visible : Visibility.Collapsed;
+                if (showBar)
+                {
+                    if (_bgDynamicText != null) _bgDynamicText.Text = cnt + " 组后台残留";
+                    if (_bgDynamicMbText != null) _bgDynamicMbText.Text = mb + " MB";
+                }
+                if (changed)
+                {
+                    var op = Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ClampIntoWorkingArea();
+                        UpdateWallpaperGlassViewbox();
+                    }), DispatcherPriority.Loaded);
+                    if (op == null) return;
+                }
+            }
+
+            if (_tabBgBtn != null)
+            {
+                _tabBgBtn.Content = new TextBlock
+                {
+                    Text = (cnt > 0) ? ("后台·" + cnt) : "后台",
+                    FontFamily = UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Normal
+                };
+            }
+        }
+
+        private void RunManualCleanAll()
+        {
+            if (_bgBusy) return;
+            var scan = _bgHunter.ScanBackgroundResidues(_cfg, CollectActiveAudioProcNames());
+            if (scan.Groups.Count == 0)
+            {
+                _lastBgScan = scan;
+                UpdateBgIndicators();
+                if (_drawerOpen && _activeTab == "bg") RefreshBgDrawerUi();
+                ShowToast("后台已经很干净，没有可清理的残留进程");
+                return;
+            }
+
+            var kr = _bgHunter.KillAllGroups(scan.Groups);
+            _lastBgScan = _bgHunter.ScanBackgroundResidues(_cfg, CollectActiveAudioProcNames());
+            UpdateBgIndicators();
+            if (_drawerOpen && _activeTab == "bg") RefreshBgDrawerUi();
+            RefreshDrawerControls();
+
+            if (kr.KilledGroups > 0)
+            {
+                string skipNote = (kr.SkippedAdmin > 0) ? ("（跳过 " + kr.SkippedAdmin + " 组提权进程）") : "";
+                ShowToast("已清杀 " + kr.KilledGroups + " 组后台（" + kr.KilledProcesses + " 进程，释放 " + kr.FreedMb + " MB）" + skipNote);
+            }
+            else if (kr.SkippedAdmin > 0)
+            {
+                ShowToast("剩余 " + kr.SkippedAdmin + " 组为管理员提权服务，已安全跳过");
+            }
+            else
+            {
+                ShowToast("未能结束目标进程，可能已自行退出");
+            }
+        }
+
+        private void AddBgWhitelist(string key, string displayName)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            if (_cfg.BgWhitelist == null) _cfg.BgWhitelist = new List<string>();
+            if (!_cfg.BgWhitelist.Any(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase)))
+            {
+                _cfg.BgWhitelist.Add(key);
+            }
+            ConfigStore.Save(_cfg);
+            RunBgScan();
+            RefreshBgDrawerUi();
+            ShowToast("已永久保护「" + displayName + "」（加入白名单）");
+        }
+
+        private void RefreshBgDrawerUi()
+        {
+            if (_bgListHost == null) return;
+            bool isLight = IsLightBase();
+            Brush fg = isLight ? new SolidColorBrush(Color.FromRgb(15, 23, 42)) : Brushes.White;
+            Brush subFg = isLight ? new SolidColorBrush(Color.FromArgb(175, 15, 23, 42)) : new SolidColorBrush(Color.FromArgb(190, 255, 255, 255));
+            Brush rowBg = new SolidColorBrush(isLight ? Color.FromArgb(128, 255, 255, 255) : Color.FromArgb(26, 255, 255, 255));
+            Brush rowRim = new SolidColorBrush(isLight ? Color.FromArgb(175, 255, 255, 255) : Color.FromArgb(46, 255, 255, 255));
+
+            var groups = (_lastBgScan != null && _lastBgScan.Groups != null) ? _lastBgScan.Groups : new List<BgProcessGroup>();
+            if (_bgStatMain != null)
+            {
+                _bgStatMain.Foreground = fg;
+                _bgStatMain.Text = (groups.Count > 0) ? ("发现 " + groups.Count + " 组残留") : "后台很干净";
+            }
+            if (_bgStatSub != null)
+            {
+                _bgStatSub.Foreground = subFg;
+                _bgStatSub.Text = (groups.Count > 0)
+                    ? ("共占 " + _lastBgScan.TotalMemoryMb + " MB · " + _lastBgScan.TotalProcessCount + " 进程")
+                    : "仅手动清理 · 绝不自动杀后台";
+            }
+
+            _bgListHost.Children.Clear();
+            if (groups.Count == 0)
+            {
+                _bgListHost.Children.Add(new TextBlock
+                {
+                    Text = "当前没有无窗偷跑的第三方后台进程",
+                    FontFamily = UiFont,
+                    FontSize = 11,
+                    Opacity = 0.72,
+                    Foreground = fg,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 10, 0, 10)
+                });
+            }
+            else
+            {
+                foreach (var grp in groups.Take(12))
+                {
+                    var cap = grp;
+                    var rowBorder = new Border
+                    {
+                        CornerRadius = new CornerRadius(12),
+                        Padding = new Thickness(7, 6, 7, 6),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        Background = rowBg,
+                        BorderBrush = rowRim,
+                        BorderThickness = new Thickness(1)
+                    };
+                    if (!string.IsNullOrEmpty(cap.ExePath))
+                    {
+                        rowBorder.ToolTip = cap.DisplayName + "\n路径: " + cap.ExePath;
+                    }
+
+                    var rowGrid = new Grid();
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    // 24x24 极简矢量首字徽章（零 .ico Bitmap 内存开销）
+                    Color bc = PickBadgeColor(cap.Key);
+                    var badge = new Border
+                    {
+                        Width = 24,
+                        Height = 24,
+                        CornerRadius = new CornerRadius(8),
+                        Margin = new Thickness(0, 0, 7, 0),
+                        Background = new SolidColorBrush(Color.FromArgb(228, bc.R, bc.G, bc.B)),
+                        Child = new TextBlock
+                        {
+                            Text = cap.BadgeText,
+                            Foreground = Brushes.White,
+                            FontFamily = UiFontBold,
+                            FontSize = 11,
+                            FontWeight = FontWeights.Bold,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                    };
+                    Grid.SetColumn(badge, 0);
+                    rowGrid.Children.Add(badge);
+
+                    // 中间名称 + 内存/倒计时状态
+                    var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
+                    var titleLine = new StackPanel { Orientation = Orientation.Horizontal };
+                    titleLine.Children.Add(new TextBlock
+                    {
+                        Text = cap.DisplayName,
+                        Foreground = fg,
+                        FontFamily = UiFontBold,
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        MaxWidth = 104,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    if (cap.Pids.Count > 1)
+                    {
+                        titleLine.Children.Add(new Border
+                        {
+                            CornerRadius = new CornerRadius(5),
+                            Padding = new Thickness(4, 0.5, 4, 0.5),
+                            Margin = new Thickness(4, 0, 0, 0),
+                            Background = new SolidColorBrush(isLight ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(42, 255, 255, 255)),
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Child = new TextBlock
+                            {
+                                Text = "×" + cap.Pids.Count,
+                                Foreground = fg,
+                                FontFamily = MonoFont,
+                                FontSize = 8.8
+                            }
+                        });
+                    }
+                    infoStack.Children.Add(titleLine);
+
+                    string statusStr;
+                    Brush statusBrush = subFg;
+                    if (cap.RequiresAdmin)
+                    {
+                        statusStr = cap.MemoryMb + " MB · 提权";
+                    }
+                    else if (cap.EverHadWindow)
+                    {
+                        statusStr = cap.MemoryMb + " MB · 关窗残留";
+                        statusBrush = isLight ? new SolidColorBrush(Color.FromRgb(180, 83, 9)) : new SolidColorBrush(Color.FromRgb(253, 230, 138));
+                    }
+                    else
+                    {
+                        statusStr = cap.MemoryMb + " MB · 后台缓存";
+                    }
+
+                    infoStack.Children.Add(new TextBlock
+                    {
+                        Text = statusStr,
+                        Foreground = statusBrush,
+                        FontFamily = UiFont,
+                        FontSize = 9.5,
+                        Margin = new Thickness(0, 1.5, 0, 0),
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    Grid.SetColumn(infoStack, 1);
+                    rowGrid.Children.Add(infoStack);
+
+                    // 右侧两颗极简单色矢量按钮（永久白名单 / 手动秒杀）
+                    var ops = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+                    var btnSafe = MakeBgRowIconButton(
+                        IconLibrary.Shield,
+                        fg,
+                        new SolidColorBrush(isLight ? Color.FromArgb(24, 15, 23, 42) : Color.FromArgb(30, 255, 255, 255)),
+                        "加入永久白名单（不再显示、永不清理）");
+                    btnSafe.Click += delegate { AddBgWhitelist(cap.Key, cap.DisplayName); };
+                    ops.Children.Add(btnSafe);
+
+                    var btnKill = MakeBgRowIconButton(
+                        IconLibrary.CloseX,
+                        cap.RequiresAdmin ? subFg : (isLight ? new SolidColorBrush(Color.FromRgb(190, 18, 60)) : new SolidColorBrush(Color.FromRgb(255, 228, 230))),
+                        cap.RequiresAdmin
+                            ? new SolidColorBrush(Color.FromArgb(18, 128, 128, 128))
+                            : new SolidColorBrush(Color.FromArgb(isLight ? (byte)36 : (byte)76, 225, 29, 72)),
+                        cap.RequiresAdmin ? "该服务为管理员提权进程，普通权限已安全跳过" : ("立刻结束「" + cap.DisplayName + "」全部后台进程"));
+                    btnKill.Margin = new Thickness(5, 0, 0, 0);
+                    btnKill.Click += delegate
+                    {
+                        if (cap.RequiresAdmin)
+                        {
+                            ShowToast("「" + cap.DisplayName + "」为提权服务，当前零 UAC 模式已安全跳过");
+                            return;
+                        }
+                        var kr = _bgHunter.KillGroup(cap);
+                        RunBgScan();
+                        RefreshBgDrawerUi();
+                        RefreshDrawerControls();
+                        if (kr.KilledProcesses > 0)
+                        {
+                            ShowToast("已清杀 " + cap.DisplayName + "（" + kr.KilledProcesses + " 进程，释放 " + kr.FreedMb + " MB）");
+                        }
+                    };
+                    ops.Children.Add(btnKill);
+
+                    Grid.SetColumn(ops, 2);
+                    rowGrid.Children.Add(ops);
+                    rowBorder.Child = rowGrid;
+                    _bgListHost.Children.Add(rowBorder);
+                }
+            }
+
+            RefreshBgRulesPanel();
+        }
+
+        private Button MakeBgRowIconButton(string pathData, Brush iconFill, Brush bg, string tip)
+        {
+            var btn = MakeRoundedButton(IconLibrary.CreateIcon(pathData, 10.5, iconFill), 7, new Thickness(0));
+            btn.Width = 21;
+            btn.Height = 21;
+            btn.Background = bg;
+            btn.BorderBrush = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255));
+            btn.BorderThickness = new Thickness(0.8);
+            btn.ToolTip = tip;
+            return btn;
+        }
+
+        private void RefreshBgRulesPanel()
+        {
+            if (_bgRulesToggleBtn == null || _bgRulesCabin == null) return;
+            bool isLight = IsLightBase();
+            Brush normalBg = new SolidColorBrush(isLight ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(34, 255, 255, 255));
+            Brush normalFg = isLight ? new SolidColorBrush(Color.FromRgb(15, 23, 42)) : Brushes.White;
+
+            int wCnt = (_cfg.BgWhitelist != null) ? _cfg.BgWhitelist.Count : 0;
+
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(new TextBlock
+            {
+                Text = "永久白名单 (" + wCnt + ")",
+                FontFamily = UiFont,
+                FontSize = 10,
+                Opacity = 0.84,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var arrow = new TextBlock
+            {
+                Text = _bgRulesOpen ? "收起 ▴" : "管理 ▾",
+                FontFamily = UiFont,
+                FontSize = 10,
+                Opacity = 0.78,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(arrow, 1);
+            row.Children.Add(arrow);
+            _bgRulesToggleBtn.Content = row;
+
+            _bgRulesCabin.Visibility = _bgRulesOpen ? Visibility.Visible : Visibility.Collapsed;
+            if (!_bgRulesOpen) return;
+
+            _bgWhitelistWrap.Children.Clear();
+            if (wCnt == 0)
+            {
+                _bgWhitelistWrap.Children.Add(new TextBlock { Text = "暂无（系统核心/输入法/发声应用/游戏伴侣已内置保护）", FontFamily = UiFont, FontSize = 9.8, Opacity = 0.62 });
+            }
+            else
+            {
+                foreach (string w in _cfg.BgWhitelist.ToList())
+                {
+                    string capW = w;
+                    string disp = BackgroundHunter.GetFriendlyName(capW);
+                    var chip = CreatePillChip(disp + " ×", delegate
+                    {
+                        _cfg.BgWhitelist.RemoveAll(x => string.Equals(x, capW, StringComparison.OrdinalIgnoreCase));
+                        ConfigStore.Save(_cfg);
+                        RunBgScan();
+                        RefreshBgDrawerUi();
+                        ShowToast("已移出白名单：" + disp);
+                    });
+                    chip.Margin = new Thickness(0, 0, 5, 4);
+                    chip.Background = normalBg;
+                    chip.Foreground = normalFg;
+                    _bgWhitelistWrap.Children.Add(chip);
+                }
+            }
+        }
+
         private void SetBaseTheme(string baseTheme)
         {
             _cfg.BaseTheme = baseTheme;
@@ -4012,6 +5005,11 @@ namespace AudioWidgetPro
             _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2000) };
             _syncTimer.Tick += async delegate { await PeriodicSyncAsync(); };
             _syncTimer.Start();
+
+            // 后台残留只读巡检（10 秒轻量扫描一次，绝不自动杀进程，全屏游戏自动休眠）
+            _bgTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10000) };
+            _bgTimer.Tick += OnBgTimerTick;
+            _bgTimer.Start();
 
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2200) };
             _toastTimer.Tick += delegate
@@ -4345,6 +5343,10 @@ namespace AudioWidgetPro
                                     Logger.Write("检测到 FPS 游戏退出 -> 自动恢复默认输出: " + defDev.FriendlyName);
                                     SwitchToDevice(defDev, false, false);
                                 }
+                                if (_cfg.GameModeCloseCompanionsOnExit && _cfg.GameModeCompanions != null && _cfg.GameModeCompanions.Count > 0)
+                                {
+                                    BackgroundHunter.CloseCompanions(_cfg.GameModeCompanions);
+                                }
                             }
                         }
                     }
@@ -4667,8 +5669,8 @@ namespace AudioWidgetPro
             ClampIntoWorkingArea();
             UpdateWallpaperGlassViewbox();
 
-            // 启动完成 3.5 秒后做一次轻量内存整理，回收初始化/壁纸解码临时缓冲
-            var trimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3500) };
+            // 启动完成 6 秒后（待首轮后台巡检与壁纸解码落稳）做一次轻量内存整理
+            var trimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(6000) };
             trimTimer.Tick += delegate
             {
                 trimTimer.Stop();
@@ -4899,6 +5901,7 @@ namespace AudioWidgetPro
             try { _spectrumTimer.Stop(); } catch { }
             try { _fxEngineTimer.Stop(); } catch { }
             try { _syncTimer.Stop(); } catch { }
+            try { if (_bgTimer != null) _bgTimer.Stop(); } catch { }
             try { if (_bootTimer != null) _bootTimer.Stop(); } catch { }
             try { _fx.Shutdown(); } catch { }
             try { _audio.Dispose(); } catch { }

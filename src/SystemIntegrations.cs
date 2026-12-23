@@ -28,6 +28,9 @@ namespace AudioWidgetPro
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 
@@ -88,6 +91,28 @@ namespace AudioWidgetPro
             public IntPtr Data;
             public int SizeOfData;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x;
+            public int y;
+            public int cx;
+            public int cy;
+            public uint flags;
+        }
+
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        public const int WM_WINDOWPOSCHANGING = 0x0046;
+        public const int WM_MOUSEACTIVATE = 0x0021;
+        public const int MA_NOACTIVATE = 3;
 
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -174,9 +199,60 @@ namespace AudioWidgetPro
                 int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
                 ex |= WS_EX_TOOLWINDOW;
                 if (noActivate) ex |= WS_EX_NOACTIVATE;
+                else ex &= ~WS_EX_NOACTIVATE;
                 SetWindowLong(hwnd, GWL_EXSTYLE, ex);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// 将窗口精准压入桌面 Z-Order 最底层（位于桌面壁纸之上、一切常规窗口与全屏游戏之下）
+        /// </summary>
+        public static void SendToDesktopBottom(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        public static void ClearTopmostFlag(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 在 WndProc 的 WM_WINDOWPOSCHANGING 中拦截层级改动：
+        /// 1) 死锁 HWND_BOTTOM + SWP_NOACTIVATE，杜绝打开游戏/全屏应用或重布局时自动弹到最顶面；
+        /// 2) 拦截 Win+D 显示桌面引发的 -32000 移出屏幕，保持稳稳贴在桌面上。
+        /// </summary>
+        public static bool EnforceDesktopBottomInWindowPosChanging(IntPtr lParam)
+        {
+            if (lParam == IntPtr.Zero) return false;
+            try
+            {
+                WINDOWPOS pos = (WINDOWPOS)Marshal.PtrToStructure(lParam, typeof(WINDOWPOS));
+                if (pos.x <= -30000 || pos.y <= -30000)
+                {
+                    pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
+                }
+                pos.hwndInsertAfter = HWND_BOTTOM;
+                pos.flags &= ~SWP_NOZORDER;
+                pos.flags |= SWP_NOACTIVATE;
+                Marshal.StructureToPtr(pos, lParam, false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         [DllImport("user32.dll")]

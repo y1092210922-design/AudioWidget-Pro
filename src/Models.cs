@@ -39,6 +39,7 @@ namespace AudioWidgetPro
         public bool HasV32BgDefaults { get; set; }     // v3.2 后台猎手默认配置初始化标记
         public bool AutoValorant { get; set; }
         public bool TopMost { get; set; }
+        public bool IsMiniMode { get; set; }           // 方案 B：极致袖珍悬浮岛折叠状态记忆
         public bool EnableSpectrum { get; set; }
         public Dictionary<string, int> DeviceVolumes { get; set; }
         public Dictionary<string, string> DevicePresets { get; set; }
@@ -71,6 +72,7 @@ namespace AudioWidgetPro
             HasV32BgDefaults = true;
             AutoValorant = true;
             TopMost = false;
+            IsMiniMode = false;
             EnableSpectrum = true;
             DeviceVolumes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             DeviceVolumes["headphone"] = 76;

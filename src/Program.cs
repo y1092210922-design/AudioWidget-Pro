@@ -22,7 +22,7 @@ namespace AudioWidgetPro
                 return;
             }
 
-            Logger.Write("===== AudioWidget Pro v3.1 (全设备通用原生引擎) 启动 PID=" + Process.GetCurrentProcess().Id + " =====");
+            Logger.Write("===== AudioWidget Pro v3.3.0 (液态玻璃悬浮岛 · 桌面贴底 · 自愈引擎) 启动 PID=" + Process.GetCurrentProcess().Id + " =====");
 
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
             {

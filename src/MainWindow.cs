@@ -23,8 +23,10 @@ namespace AudioWidgetPro
     {
         // 方案 B：macOS 控制中心舒展方卡（292px 宽 · 34px 外圆角 · 15px 边距 · 19px 严格同心内圆角）
         private const double CardWidth = 292.0;
+        private const double MiniWidth = 214.0;
         private const double ShadowPad = 14.0;
         private const double CardRadius = 34.0;
+        private const double MiniRadius = 22.0;
         private const double InnerRadius = 19.0;
 
         // 纯静态无锯齿字体组合：英文数字走原生静态 Segoe UI，中文走静态 MiSans（彻底避开 .NET 4.8 不兼容的 -VF.ttf 可变字体）
@@ -39,12 +41,21 @@ namespace AudioWidgetPro
         private readonly BackgroundHunter _bgHunter;
 
         private IntPtr _hwnd = IntPtr.Zero;
+        private HwndSource _hwndSource;
         private WinForms.NotifyIcon _trayIcon;
         private bool _reallyExiting = false;
 
         // 实时业务状态（全设备自动发现，零硬件写死，跨电脑通用）
         private List<AudioDeviceInfo> _realDevices = new List<AudioDeviceInfo>();
         private string _activeDeviceId = "";
+        private string _desiredDeviceId = "";              // 用户主观期望的输出设备（掉线兜底切走时不覆盖）
+        private string _autoFallbackFromDeviceId = "";     // 因息屏/拔线被迫临时切走的原始设备 ID，重连后自动回归
+        private DateTime _lastAutoHealUtc = DateTime.MinValue;
+        private DateTime _lastSwitchUtc = DateTime.MinValue;
+        private DispatcherTimer _wakeHealTimer;
+        private DispatcherTimer _returnOnlineTimer;
+        private DispatcherTimer _powerBounceTimer;
+        private bool _wasFullscreenPrev = false;
         private readonly AudioDeviceInfo[] _slotDevices = new AudioDeviceInfo[4];
         private bool _slot3IsMore = false;
         private DispatcherTimer _postSwitchTimer;
@@ -160,7 +171,23 @@ namespace AudioWidgetPro
         private System.Windows.Shapes.Path _bgHeaderIcon;
         private Border _bgHeaderBadge;
         private TextBlock _bgHeaderBadgeText;
-        private Border _gripBar;
+        private Button _collapseToMiniBtn;
+        private System.Windows.Shapes.Path _collapseToMiniIcon;
+        private StackPanel _fullContentStack;
+        private Grid _miniDockGrid;
+        private Button _miniDevBtn;
+        private Ellipse _miniStatusDot;
+        private System.Windows.Shapes.Path _miniDevIcon;
+        private Button _miniVolBtn;
+        private System.Windows.Shapes.Path _miniVolIcon;
+        private TextBlock _miniVolText;
+        private Button _miniPlayBtn;
+        private System.Windows.Shapes.Path _miniPlayIcon;
+        private Button _miniGameBtn;
+        private System.Windows.Shapes.Path _miniGameIcon;
+        private Button _miniExpandBtn;
+        private System.Windows.Shapes.Path _miniExpandIcon;
+        private bool _isMiniMode = false;
         private Border _bgDynamicBar;
         private Ellipse _bgDynamicPulse;
         private TextBlock _bgDynamicText;
@@ -293,6 +320,8 @@ namespace AudioWidgetPro
             _bgHunter = new BackgroundHunter();
 
             _activeDeviceId = _cfg.CurrentDeviceId ?? "";
+            _desiredDeviceId = _activeDeviceId;
+            _isMiniMode = _cfg.IsMiniMode;
             _lastWallpaperSig = Win11Native.GetWallpaperSignature();
             _wpPalette = Win11Native.ExtractWallpaperPalette();
             _wpBitmap = Win11Native.LoadEnhancedWallpaperBitmap(640);
@@ -333,9 +362,119 @@ namespace AudioWidgetPro
         {
             base.OnSourceInitialized(e);
             _hwnd = new WindowInteropHelper(this).Handle;
-            Win11Native.ApplyToolWindowStyle(_hwnd, false);
+            _hwndSource = HwndSource.FromHwnd(_hwnd);
+            if (_hwndSource != null)
+            {
+                _hwndSource.AddHook(WndProc);
+            }
+            ApplyDesktopZOrder();
+
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnSystemSessionSwitch;
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
+
             ApplyTheme();
             UpdateWallpaperGlassViewbox();
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (!_cfg.TopMost)
+            {
+                if (msg == Win11Native.WM_WINDOWPOSCHANGING)
+                {
+                    Win11Native.EnforceDesktopBottomInWindowPosChanging(lParam);
+                }
+                else if (msg == Win11Native.WM_MOUSEACTIVATE && !_fxNameRowOpen)
+                {
+                    handled = true;
+                    return new IntPtr(Win11Native.MA_NOACTIVATE);
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ApplyDesktopZOrder()
+        {
+            Topmost = _cfg.TopMost;
+            if (_hwnd == IntPtr.Zero) return;
+
+            bool pinToDesktop = !_cfg.TopMost;
+            Win11Native.ApplyToolWindowStyle(_hwnd, pinToDesktop && !_fxNameRowOpen);
+            if (pinToDesktop)
+            {
+                Win11Native.ClearTopmostFlag(_hwnd);
+                Win11Native.SendToDesktopBottom(_hwnd);
+            }
+        }
+
+        private void OnSystemPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+            {
+                Logger.Write("检测到系统从休眠/睡眠唤醒 -> 触发音频通道自检重握");
+                ScheduleWakeAudioHeal(1400, "系统唤醒");
+            }
+        }
+
+        private void OnSystemSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock ||
+                e.Reason == Microsoft.Win32.SessionSwitchReason.ConsoleConnect)
+            {
+                Logger.Write("检测到系统解锁/回到桌面 -> 触发音频通道自检重握");
+                ScheduleWakeAudioHeal(1100, "系统解锁");
+            }
+        }
+
+        private void OnSystemDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (!_cfg.TopMost) Win11Native.SendToDesktopBottom(_hwnd);
+                UpdateWallpaperGlassViewbox();
+                ScheduleWakeAudioHeal(1200, "显示器状态变更");
+            }));
+        }
+
+        private void ScheduleWakeAudioHeal(int delayMs, string reason)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_wakeHealTimer != null)
+                {
+                    _wakeHealTimer.Stop();
+                    _wakeHealTimer = null;
+                }
+                _wakeHealTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(delayMs) };
+                _wakeHealTimer.Tick += delegate
+                {
+                    _wakeHealTimer.Stop();
+                    _wakeHealTimer = null;
+                    try
+                    {
+                        if (!_cfg.TopMost) Win11Native.SendToDesktopBottom(_hwnd);
+                        RefreshDeviceMapFast();
+                        _fx.NotifyDeviceChanged();
+
+                        string targetId = !string.IsNullOrEmpty(_autoFallbackFromDeviceId)
+                            ? _autoFallbackFromDeviceId
+                            : (!string.IsNullOrEmpty(_desiredDeviceId) ? _desiredDeviceId : _activeDeviceId);
+                        var target = FindDeviceById(targetId);
+                        if (target != null)
+                        {
+                            Logger.Write("音频自愈触发(" + reason + ") -> 强制重握 " + target.FriendlyName);
+                            _autoFallbackFromDeviceId = "";
+                            SwitchToDevice(target, true, false, true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Write("音频唤醒自愈异常: " + ex.Message);
+                    }
+                };
+                _wakeHealTimer.Start();
+            }));
         }
 
         private Color GetAccentColor()
@@ -426,7 +565,7 @@ namespace AudioWidgetPro
             {
                 if (_glassClipHost.ActualWidth > 4 && _glassClipHost.ActualHeight > 4)
                 {
-                    double r = CardRadius - 1.3;
+                    double r = (_isMiniMode ? MiniRadius : CardRadius) - 1.3;
                     _glassClipHost.Clip = new RectangleGeometry(
                         new Rect(0, 0, _glassClipHost.ActualWidth, _glassClipHost.ActualHeight), r, r);
                     UpdateWallpaperGlassViewbox();
@@ -506,12 +645,21 @@ namespace AudioWidgetPro
                 Orientation = Orientation.Vertical,
                 Margin = new Thickness(15, 14, 15, 15)
             };
+            _fullContentStack = mainStack;
             TextOptions.SetTextFormattingMode(mainStack, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(mainStack, TextRenderingMode.ClearType);
             RenderOptions.SetClearTypeHint(mainStack, ClearTypeHint.Enabled);
 
-            // --- 顶部状态行 ---
-            var headerGrid = new Grid { Margin = new Thickness(2, 0, 2, 10) };
+            // --- 顶部状态行（双击顶栏可一键折叠为袖珍悬浮岛） ---
+            var headerGrid = new Grid { Margin = new Thickness(2, 0, 2, 10), Background = Brushes.Transparent };
+            headerGrid.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2 && !IsInsideButton(e.OriginalSource as DependencyObject))
+                {
+                    SetMiniMode(true, true);
+                    e.Handled = true;
+                }
+            };
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -618,16 +766,16 @@ namespace AudioWidgetPro
             _bgHeaderWrap.Children.Add(_bgHeaderBadge);
             rightHeader.Children.Add(_bgHeaderWrap);
 
-            _gripBar = new Border
-            {
-                Width = 24,
-                Height = 3.5,
-                CornerRadius = new CornerRadius(2),
-                Margin = new Thickness(8, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "按住卡片空白处可拖动，松手自动贴边"
-            };
-            rightHeader.Children.Add(_gripBar);
+            // 折叠为方案 B 极致袖珍悬浮岛按钮（取代旧死横条，顶栏更精致对称）
+            _collapseToMiniIcon = IconLibrary.CreateRawPath(IconLibrary.ChevronUp, 11.0, Brushes.White);
+            _collapseToMiniBtn = MakeRoundedButton(_collapseToMiniIcon, 11, new Thickness(0));
+            _collapseToMiniBtn.Width = 22;
+            _collapseToMiniBtn.Height = 22;
+            _collapseToMiniBtn.Margin = new Thickness(6, 0, 0, 0);
+            _collapseToMiniBtn.VerticalAlignment = VerticalAlignment.Center;
+            _collapseToMiniBtn.ToolTip = "折叠为袖珍悬浮岛（双击顶栏也可快速折叠）";
+            _collapseToMiniBtn.Click += delegate { SetMiniMode(true, true); };
+            rightHeader.Children.Add(_collapseToMiniBtn);
             Grid.SetColumn(rightHeader, 2);
             headerGrid.Children.Add(rightHeader);
             mainStack.Children.Add(headerGrid);
@@ -1775,13 +1923,13 @@ namespace AudioWidgetPro
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             var dockBtn = CreatePillChip("贴回右侧", delegate { DockToRightCenter(); });
-            _topMostBtn = CreatePillChip(_cfg.TopMost ? "置顶:开" : "置顶:关", delegate
+            _topMostBtn = CreatePillChip(_cfg.TopMost ? "置顶:开" : "贴桌面", delegate
             {
                 _cfg.TopMost = !_cfg.TopMost;
-                Topmost = _cfg.TopMost;
+                ApplyDesktopZOrder();
                 ConfigStore.Save(_cfg);
                 RefreshDrawerControls();
-                ShowToast(_cfg.TopMost ? "已设为窗口置顶" : "已取消置顶（不遮挡应用）");
+                ShowToast(_cfg.TopMost ? "已设为窗口置顶" : "已锁定贴桌面底层（不遮挡游戏与全屏）");
             });
             Grid.SetColumn(dockBtn, 0);
             Grid.SetColumn(_topMostBtn, 2);
@@ -1794,14 +1942,336 @@ namespace AudioWidgetPro
             mainStack.Children.Add(_drawerPanel);
 
             _glassClipHost.Children.Add(mainStack);
+
+            // Layer E2: 方案 B · 214×44 极致袖珍液态玻璃悬浮岛（与原卡共享同一壁纸折射底层与镜面边）
+            _miniDockGrid = BuildMiniIslandUi();
+            _miniDockGrid.Visibility = Visibility.Collapsed;
+            _glassClipHost.Children.Add(_miniDockGrid);
+
             _rootBorder.Child = _glassClipHost;
             outerWrap.Children.Add(_rootBorder);
             Content = outerWrap;
+
+            if (_isMiniMode)
+            {
+                ApplyMiniGeometry(true, false);
+            }
 
             RebuildSwatchesUi();
             ApplyTheme();
             RefreshPresetChips();
             RefreshDrawerControls();
+        }
+
+        private Grid BuildMiniIslandUi()
+        {
+            var g = new Grid
+            {
+                Margin = new Thickness(7, 6, 7, 6),
+                Height = 30,
+                Background = Brushes.Transparent
+            };
+            TextOptions.SetTextFormattingMode(g, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(g, TextRenderingMode.ClearType);
+            RenderOptions.SetClearTypeHint(g, ClearTypeHint.Enabled);
+
+            g.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2 && !IsInsideButton(e.OriginalSource as DependencyObject))
+                {
+                    SetMiniMode(false, true);
+                    e.Handled = true;
+                }
+            };
+
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 设备胶囊
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // 音量胶囊
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 播/停
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 游戏
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 展开
+
+            // 1) 设备切换胶囊（绿点 + 设备矢量标：左键循环切换，右键选指定设备）
+            var devInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _miniStatusDot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 5, 0)
+            };
+            _miniDevIcon = IconLibrary.CreateRawPath(IconLibrary.HiFiSpeaker, 12.5, Brushes.White);
+            devInner.Children.Add(_miniStatusDot);
+            devInner.Children.Add(_miniDevIcon);
+            _miniDevBtn = MakeRoundedButton(devInner, 14, new Thickness(8, 0, 8, 0));
+            _miniDevBtn.Height = 28;
+            _miniDevBtn.VerticalAlignment = VerticalAlignment.Center;
+            _miniDevBtn.Click += delegate { CycleNextAudioDevice(); };
+            _miniDevBtn.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                ShowAllDevicesContextMenu(_miniDevBtn);
+                e.Handled = true;
+            };
+            Grid.SetColumn(_miniDevBtn, 0);
+            g.Children.Add(_miniDevBtn);
+
+            // 2) 音量胶囊（左键静音/恢复，整颗悬浮岛滚轮调音量）
+            var volInner = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _miniVolIcon = IconLibrary.CreateRawPath(IconLibrary.SpeakerWave, 11.0, Brushes.White);
+            _miniVolIcon.Margin = new Thickness(0, 0, 4, 0);
+            _miniVolText = new TextBlock
+            {
+                Text = "68%",
+                FontFamily = MonoFont,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            volInner.Children.Add(_miniVolIcon);
+            volInner.Children.Add(_miniVolText);
+            _miniVolBtn = MakeRoundedButton(volInner, 14, new Thickness(6, 0, 6, 0));
+            _miniVolBtn.Height = 28;
+            _miniVolBtn.Margin = new Thickness(5, 0, 5, 0);
+            _miniVolBtn.VerticalAlignment = VerticalAlignment.Center;
+            _miniVolBtn.ToolTip = "滚轮直接调节音量 · 左键一键静音/恢复";
+            _miniVolBtn.Click += delegate
+            {
+                _masterMuted = !_masterMuted;
+                _audio.SetMasterMuted(_masterMuted);
+                UpdateVolumeVisual();
+            };
+            Grid.SetColumn(_miniVolBtn, 1);
+            g.Children.Add(_miniVolBtn);
+
+            // 3) 媒体播放/暂停圆钮
+            _miniPlayIcon = IconLibrary.CreateRawPath(IconLibrary.Play, 10.5, Brushes.White);
+            _miniPlayBtn = MakeRoundedButton(_miniPlayIcon, 14, new Thickness(0));
+            _miniPlayBtn.Width = 28;
+            _miniPlayBtn.Height = 28;
+            _miniPlayBtn.Margin = new Thickness(0, 0, 5, 0);
+            _miniPlayBtn.VerticalAlignment = VerticalAlignment.Center;
+            _miniPlayBtn.ToolTip = "播放 / 暂停当前媒体";
+            _miniPlayBtn.Click += async delegate { await ToggleActiveMediaPlayPauseAsync(); };
+            Grid.SetColumn(_miniPlayBtn, 2);
+            g.Children.Add(_miniPlayBtn);
+
+            // 4) 暗石榴红琉璃「游戏模式」圆钮
+            _miniGameIcon = IconLibrary.CreateRawPath(IconLibrary.Bolt, 11.5, Brushes.White);
+            _miniGameBtn = MakeRoundedButton(_miniGameIcon, 14, new Thickness(0));
+            _miniGameBtn.Width = 28;
+            _miniGameBtn.Height = 28;
+            _miniGameBtn.Margin = new Thickness(0, 0, 5, 0);
+            _miniGameBtn.VerticalAlignment = VerticalAlignment.Center;
+            _miniGameBtn.Background = new LinearGradientBrush(
+                Color.FromArgb(182, 168, 42, 64),
+                Color.FromArgb(196, 118, 24, 42), 45);
+            _miniGameBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(128, 255, 198, 208));
+            _miniGameBtn.Foreground = Brushes.White;
+            _miniGameBtn.ToolTip = "一键游戏模式（切耳机 + 挂游戏预设 + 开麦 + 清后台）";
+            _miniGameBtn.Click += delegate { TriggerValorantMode(false); };
+            Grid.SetColumn(_miniGameBtn, 3);
+            g.Children.Add(_miniGameBtn);
+
+            // 5) 展开完整卡片圆钮
+            _miniExpandIcon = IconLibrary.CreateRawPath(IconLibrary.ChevronDown, 11.0, Brushes.White);
+            _miniExpandBtn = MakeRoundedButton(_miniExpandIcon, 14, new Thickness(0));
+            _miniExpandBtn.Width = 28;
+            _miniExpandBtn.Height = 28;
+            _miniExpandBtn.VerticalAlignment = VerticalAlignment.Center;
+            _miniExpandBtn.ToolTip = "展开完整音频中控卡片";
+            _miniExpandBtn.Click += delegate { SetMiniMode(false, true); };
+            Grid.SetColumn(_miniExpandBtn, 4);
+            g.Children.Add(_miniExpandBtn);
+
+            return g;
+        }
+
+        private void ApplyMiniGeometry(bool mini, bool anchorRightEdge)
+        {
+            double oldWidth = Width;
+            double oldLeft = Left;
+            double waMid = SystemParameters.WorkArea.Left + SystemParameters.WorkArea.Width / 2.0;
+            bool alignRight = anchorRightEdge && ((oldLeft + oldWidth / 2.0) >= waMid);
+
+            _isMiniMode = mini;
+            double targetCardW = mini ? MiniWidth : CardWidth;
+            double targetR = mini ? MiniRadius : CardRadius;
+            double newWinW = targetCardW + ShadowPad * 2;
+
+            Width = newWinW;
+            _rootBorder.Width = targetCardW;
+            _rootBorder.CornerRadius = new CornerRadius(targetR);
+            _shadowBackplate.CornerRadius = new CornerRadius(targetR - 3.5);
+            _innerGlowRing.CornerRadius = new CornerRadius(targetR);
+            _innerRimBorder.CornerRadius = new CornerRadius(targetR - 1.3);
+            _sheenOverlay.Height = mini ? 24 : 70;
+            _sheenOverlay.CornerRadius = mini
+                ? new CornerRadius(targetR - 1, targetR - 1, 18, 18)
+                : new CornerRadius(targetR - 1, targetR - 1, 80, 80);
+
+            if (_fullContentStack != null) _fullContentStack.Visibility = mini ? Visibility.Collapsed : Visibility.Visible;
+            if (_miniDockGrid != null) _miniDockGrid.Visibility = mini ? Visibility.Visible : Visibility.Collapsed;
+
+            if (alignRight)
+            {
+                _snapping = true;
+                try
+                {
+                    Left = oldLeft + oldWidth - newWinW;
+                }
+                finally
+                {
+                    _snapping = false;
+                }
+            }
+        }
+
+        private void SetMiniMode(bool mini, bool saveConfig)
+        {
+            if (_isMiniMode == mini && _fullContentStack != null) return;
+            ApplyMiniGeometry(mini, IsLoaded);
+            if (saveConfig)
+            {
+                _cfg.IsMiniMode = mini;
+                _cfg.HasPosition = true;
+                _cfg.X = Left;
+                _cfg.Y = Top;
+                ConfigStore.Save(_cfg);
+            }
+            UpdateMiniVisuals();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                if (_glassClipHost.ActualWidth > 4 && _glassClipHost.ActualHeight > 4)
+                {
+                    double r = (_isMiniMode ? MiniRadius : CardRadius) - 1.3;
+                    _glassClipHost.Clip = new RectangleGeometry(
+                        new Rect(0, 0, _glassClipHost.ActualWidth, _glassClipHost.ActualHeight), r, r);
+                }
+                ClampIntoWorkingArea();
+                UpdateWallpaperGlassViewbox();
+                if (!_cfg.TopMost) Win11Native.SendToDesktopBottom(_hwnd);
+            }));
+        }
+
+        private void CycleNextAudioDevice()
+        {
+            RefreshDeviceMapFast();
+            if (_realDevices == null || _realDevices.Count == 0) return;
+            int idx = _realDevices.FindIndex(d => string.Equals(d.Id, _activeDeviceId, StringComparison.OrdinalIgnoreCase));
+            int nextIdx = (idx + 1) % _realDevices.Count;
+            SwitchToDevice(_realDevices[nextIdx], false, false, true);
+        }
+
+        private void ShowAllDevicesContextMenu(UIElement target)
+        {
+            RefreshDeviceMapFast();
+            var cm = new ContextMenu();
+            foreach (var d in _realDevices)
+            {
+                var cap = d;
+                bool isCur = string.Equals(cap.Id, _activeDeviceId, StringComparison.OrdinalIgnoreCase);
+                var mi = new MenuItem { Header = (isCur ? "✓ " : "   ") + cap.ShortName + " · " + cap.FriendlyName };
+                mi.Click += delegate { SwitchToDevice(cap, false, false, true); };
+                cm.Items.Add(mi);
+            }
+            cm.Items.Add(new Separator());
+            var miExpand = new MenuItem { Header = "展开完整音频卡片" };
+            miExpand.Click += delegate { SetMiniMode(false, true); };
+            cm.Items.Add(miExpand);
+            cm.PlacementTarget = target;
+            cm.IsOpen = true;
+        }
+
+        private async Task ToggleActiveMediaPlayPauseAsync()
+        {
+            var cur = GetCurrentMedia();
+            if (cur != null && !cur.IsFallbackAudio)
+            {
+                await _smtc.TogglePlayPauseAsync(cur.SessionId);
+            }
+            else
+            {
+                Win11Native.SendMediaPlayPause();
+            }
+            await Task.Delay(240);
+            await RefreshSmtcAsync();
+        }
+
+        private void UpdateMiniVisuals()
+        {
+            if (_miniDockGrid == null) return;
+            bool isLight = IsLightBase();
+            bool isClear = IsClearWhiteAccent();
+            Color acc = GetAccentColor();
+            Brush fg = isLight ? new SolidColorBrush(Color.FromRgb(15, 23, 42)) : Brushes.White;
+            Brush pillBg = new SolidColorBrush(isLight ? Color.FromArgb(146, 255, 255, 255) : Color.FromArgb(38, 255, 255, 255));
+            Brush pillBorder = new SolidColorBrush(isLight ? Color.FromArgb(208, 255, 255, 255) : Color.FromArgb(80, 255, 255, 255));
+
+            var activeDev = FindDeviceById(_activeDeviceId);
+            string devCat = (activeDev != null) ? activeDev.Category : "speaker";
+            string devName = (activeDev != null) ? activeDev.ShortName : "音频输出";
+            string dspTag = (!_fx.IsNativeReady) ? "直通" : (_fxPower ? _fxPreset : "直通");
+
+            Color dotColor = (isLight && isClear) ? Color.FromRgb(30, 41, 59) : (isClear ? Color.FromRgb(52, 211, 153) : acc);
+            if (_miniStatusDot != null)
+            {
+                _miniStatusDot.Fill = new SolidColorBrush(dotColor);
+            }
+            if (_miniDevIcon != null)
+            {
+                IconLibrary.SetPathIcon(_miniDevIcon, PickIconForCategory(devCat), fg);
+            }
+            if (_miniDevBtn != null)
+            {
+                _miniDevBtn.Background = pillBg;
+                _miniDevBtn.BorderBrush = pillBorder;
+                _miniDevBtn.ToolTip = devName + " · " + dspTag + "\n左键循环切换设备 · 右键选择设备";
+            }
+
+            if (_miniVolBtn != null)
+            {
+                _miniVolBtn.Background = pillBg;
+                _miniVolBtn.BorderBrush = pillBorder;
+            }
+            if (_miniVolText != null)
+            {
+                _miniVolText.Text = _masterMuted ? "静音" : (_masterVol + "%");
+                _miniVolText.Foreground = fg;
+            }
+            if (_miniVolIcon != null)
+            {
+                string vIco = (_masterMuted || _masterVol == 0) ? IconLibrary.SpeakerMute : IconLibrary.SpeakerWave;
+                IconLibrary.SetPathIcon(_miniVolIcon, vIco, fg);
+            }
+
+            var curMedia = GetCurrentMedia();
+            bool isPlaying = (curMedia != null && curMedia.IsPlaying && !curMedia.IsMuted);
+            if (_miniPlayBtn != null)
+            {
+                _miniPlayBtn.Background = pillBg;
+                _miniPlayBtn.BorderBrush = pillBorder;
+                _miniPlayBtn.ToolTip = (curMedia != null)
+                    ? (curMedia.Title + "（" + (isPlaying ? "点击暂停" : "点击播放") + "）")
+                    : "播放 / 暂停媒体";
+            }
+            if (_miniPlayIcon != null)
+            {
+                IconLibrary.SetPathIcon(_miniPlayIcon, isPlaying ? IconLibrary.Pause : IconLibrary.Play, fg);
+            }
+
+            if (_miniExpandBtn != null)
+            {
+                _miniExpandBtn.Background = pillBg;
+                _miniExpandBtn.BorderBrush = pillBorder;
+            }
+            if (_miniExpandIcon != null)
+            {
+                _miniExpandIcon.Fill = fg;
+            }
         }
 
         private void ApplyGlassPreset(double op, double blur, string toastMsg)
@@ -1861,8 +2331,8 @@ namespace AudioWidgetPro
             {
                 return;
             }
-            double cardW = _rootBorder.ActualWidth > 40 ? _rootBorder.ActualWidth : CardWidth;
-            double cardH = _rootBorder.ActualHeight > 40 ? _rootBorder.ActualHeight : 340;
+            double cardW = _rootBorder.ActualWidth > 40 ? _rootBorder.ActualWidth : (_isMiniMode ? MiniWidth : CardWidth);
+            double cardH = _rootBorder.ActualHeight > 30 ? _rootBorder.ActualHeight : (_isMiniMode ? 44.0 : 340.0);
 
             double sw = SystemParameters.PrimaryScreenWidth;
             double sh = SystemParameters.PrimaryScreenHeight;
@@ -2188,6 +2658,7 @@ namespace AudioWidgetPro
             {
                 _specTag.Text = _fullscreenSleeping ? "SLEEP 0%" : (cur.IsMuted ? "MUTED" : (cur.IsPlaying ? "LIVE" : "PAUSED"));
             }
+            UpdateMiniVisuals();
 
             _mediaDotsPanel.Children.Clear();
             if (_mediaSessions.Count <= 1)
@@ -2623,7 +3094,12 @@ namespace AudioWidgetPro
             Foreground = fg;
             _statusText.Foreground = fg;
             _specTag.Foreground = fg;
-            _gripBar.Background = new SolidColorBrush(isLight ? Color.FromArgb(82, 15, 23, 42) : Color.FromArgb(110, 255, 255, 255));
+            if (_collapseToMiniBtn != null)
+            {
+                _collapseToMiniBtn.Background = new SolidColorBrush(isLight ? Color.FromArgb(128, 255, 255, 255) : Color.FromArgb(40, 255, 255, 255));
+                _collapseToMiniBtn.BorderBrush = new SolidColorBrush(isLight ? Color.FromArgb(190, 255, 255, 255) : Color.FromArgb(88, 255, 255, 255));
+                if (_collapseToMiniIcon != null) _collapseToMiniIcon.Fill = fg;
+            }
 
             _mediaBox.Background = new SolidColorBrush(isLight ? Color.FromArgb(132, 255, 255, 255) : Color.FromArgb(34, 255, 255, 255));
             _mediaBox.BorderBrush = CreateGlassCellBorderBrush(isLight);
@@ -2705,6 +3181,7 @@ namespace AudioWidgetPro
             RebuildSwatchesUi();
             RebuildMediaTrackSlides(true);
             UpdateBgIndicators();
+            UpdateMiniVisuals();
             if (_drawerOpen && _activeTab == "mixer") RefreshAppMixerUi();
             if (_drawerOpen && _activeTab == "bg") RefreshBgDrawerUi();
         }
@@ -2927,6 +3404,7 @@ namespace AudioWidgetPro
                 _slotTiles[3].Button.Visibility = Visibility.Visible;
                 RenderMoreDevicesTile(_slotTiles[3], ordered.Count - 3, isLight, needShadow, unifiedDot);
             }
+            UpdateMiniVisuals();
         }
 
         private void RenderFxStatusTile(TileRefs t, bool isLight, bool isClear, Color acc, bool needShadow)
@@ -3188,6 +3666,7 @@ namespace AudioWidgetPro
 
             _volNumUnfilled.Foreground = unfilledTxt;
             _volNumFilled.Foreground = filledTxt;
+            UpdateMiniVisuals();
         }
 
         private void UpdateMicVisual()
@@ -3267,7 +3746,8 @@ namespace AudioWidgetPro
             var dev = _slotDevices[slotIdx];
             if (dev != null)
             {
-                SwitchToDevice(dev, false, false);
+                bool alreadyActive = string.Equals(_activeDeviceId, dev.Id, StringComparison.OrdinalIgnoreCase);
+                SwitchToDevice(dev, false, false, alreadyActive);
             }
             else if (slotIdx == 3)
             {
@@ -3305,7 +3785,14 @@ namespace AudioWidgetPro
 
         private void SwitchToDevice(AudioDeviceInfo dev, bool silentBoot, bool forceEnableFx)
         {
+            SwitchToDevice(dev, silentBoot, forceEnableFx, false);
+        }
+
+        private void SwitchToDevice(AudioDeviceInfo dev, bool silentBoot, bool forceEnableFx, bool forceRebind)
+        {
             if (dev == null) return;
+
+            _lastSwitchUtc = DateTime.UtcNow;
 
             var prev = FindDeviceById(_activeDeviceId);
             if (!silentBoot && prev != null && !string.Equals(prev.Id, dev.Id, StringComparison.OrdinalIgnoreCase))
@@ -3315,13 +3802,23 @@ namespace AudioWidgetPro
                 if (!string.IsNullOrEmpty(prev.LegacyKey)) _cfg.DeviceVolumes[prev.LegacyKey] = _masterVol;
             }
 
+            bool isSameDeviceRebind = string.Equals(_activeDeviceId, dev.Id, StringComparison.OrdinalIgnoreCase);
             _activeDeviceId = dev.Id;
+            if (!silentBoot)
+            {
+                _desiredDeviceId = dev.Id;
+                _autoFallbackFromDeviceId = "";
+            }
+            else if (string.IsNullOrEmpty(_desiredDeviceId))
+            {
+                _desiredDeviceId = dev.Id;
+            }
             _cfg.CurrentDeviceId = dev.Id;
             if (!string.IsNullOrEmpty(dev.LegacyKey)) _cfg.CurrentMode = dev.LegacyKey;
 
             string wantPreset = GetSavedPreset(dev);
             int targetVol = GetSavedVol(dev);
-            bool applySavedVol = !silentBoot;
+            bool applySavedVol = !silentBoot && !isSameDeviceRebind;
 
             if (forceEnableFx && _fx.IsNativeReady) _fxPower = true;
             _fxPreset = wantPreset;
@@ -3338,20 +3835,24 @@ namespace AudioWidgetPro
                 // 核心修复：严禁手动抢把默认设备设回 FxVirt！
                 // 正确机制：把目标物理设备 dev.Id 设为系统默认（含 eMultimedia），
                 // AudioPassthru 收到 OnDefaultDeviceChanged 后自动停旧线程、切新物理设备、并由它自己把默认切回虚拟声卡！
+                if (forceRebind)
+                {
+                    _fx.NotifyDeviceChanged();
+                }
                 string curEngineOutId = _fx.GetSelectedOutputId();
-                bool needRebind = !string.Equals(curEngineOutId, dev.Id, StringComparison.OrdinalIgnoreCase);
+                bool needRebind = forceRebind || !string.Equals(curEngineOutId, dev.Id, StringComparison.OrdinalIgnoreCase);
                 if (needRebind)
                 {
                     _fx.SwitchOutputAndPreset(dev.Id, dev.FriendlyName, wantPreset, true);
                     _audio.SetDefaultRenderAllRoles(dev.Id);
-                    SchedulePostSwitchFinish(dev, targetVol, applySavedVol);
+                    SchedulePostSwitchFinish(dev, targetVol, applySavedVol, forceRebind);
                 }
                 else
                 {
                     _fx.LoadPreset(wantPreset);
                     if (applySavedVol) _audio.SetMasterVolumePercent(targetVol);
                 }
-                Logger.Write("切换请求(内置DSP) -> " + dev.ShortName + " (" + dev.FriendlyName + ") | 预设=" + wantPreset + " | 重绑=" + needRebind);
+                Logger.Write("切换请求(内置DSP) -> " + dev.ShortName + " (" + dev.FriendlyName + ") | 预设=" + wantPreset + " | 重绑=" + needRebind + (forceRebind ? "(强制)" : ""));
             }
             else
             {
@@ -3370,19 +3871,26 @@ namespace AudioWidgetPro
 
             if (!silentBoot)
             {
-                string suffix = (_fx.IsNativeReady && _fxPower) ? (" · " + wantPreset) : " · 直通";
-                ShowToast("已切至 " + dev.ShortName + " · 音量 " + targetVol + "%" + suffix);
+                if (isSameDeviceRebind && forceRebind)
+                {
+                    ShowToast("已重连 " + dev.ShortName + " · " + ((_fx.IsNativeReady && _fxPower) ? wantPreset : "直通"));
+                }
+                else
+                {
+                    string suffix = (_fx.IsNativeReady && _fxPower) ? (" · " + wantPreset) : " · 直通";
+                    ShowToast("已切至 " + dev.ShortName + " · 音量 " + targetVol + "%" + suffix);
+                }
             }
         }
 
-        private void SchedulePostSwitchFinish(AudioDeviceInfo targetDev, int targetVol, bool applySavedVol)
+        private void SchedulePostSwitchFinish(AudioDeviceInfo targetDev, int targetVol, bool applySavedVol, bool allowPowerBounce)
         {
             if (_postSwitchTimer != null)
             {
                 _postSwitchTimer.Stop();
                 _postSwitchTimer = null;
             }
-            _postSwitchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+            _postSwitchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
             _postSwitchTimer.Tick += delegate
             {
                 _postSwitchTimer.Stop();
@@ -3394,12 +3902,97 @@ namespace AudioWidgetPro
                     {
                         _audio.SetMasterVolumePercent(targetVol);
                     }
+                    string actualOutId = _fx.GetSelectedOutputId();
                     string actualOut = _fx.GetSelectedOutputName();
-                    Logger.Write("内置引擎真实硬件落地确认 -> 期望=" + targetDev.FriendlyName + " | 引擎当前=" + (string.IsNullOrEmpty(actualOut) ? "(同步中)" : actualOut));
+                    string sysDef = _audio.GetDefaultRenderDeviceId();
+                    string fxVirt = _audio.FindFxSoundVirtualDeviceId();
+                    bool linkBroken = _fx.IsNativeReady && _fxPower && (
+                        string.IsNullOrEmpty(actualOutId) ||
+                        !string.Equals(actualOutId, targetDev.Id, StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrEmpty(fxVirt) && !string.Equals(sysDef, fxVirt, StringComparison.OrdinalIgnoreCase)));
+
+                    Logger.Write("内置引擎真实硬件落地确认 -> 期望=" + targetDev.FriendlyName + " | 引擎当前=" + (string.IsNullOrEmpty(actualOut) ? "(同步中)" : actualOut) + (linkBroken ? " [需复活]" : ""));
+
+                    if (linkBroken && allowPowerBounce)
+                    {
+                        BounceFxEngineOutput(targetDev, targetVol, applySavedVol);
+                    }
                 }
                 catch { }
             };
             _postSwitchTimer.Start();
+        }
+
+        private void BounceFxEngineOutput(AudioDeviceInfo targetDev, int targetVol, bool applySavedVol)
+        {
+            if (targetDev == null || !_fx.IsNativeReady || !_fxPower) return;
+            try
+            {
+                Logger.Write("启动引擎软重启复活通道 -> " + targetDev.FriendlyName);
+                _fx.SetPower(false);
+                _audio.SetDefaultRenderAllRoles(targetDev.Id);
+                if (_powerBounceTimer != null)
+                {
+                    _powerBounceTimer.Stop();
+                    _powerBounceTimer = null;
+                }
+                _powerBounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+                _powerBounceTimer.Tick += delegate
+                {
+                    _powerBounceTimer.Stop();
+                    _powerBounceTimer = null;
+                    try
+                    {
+                        if (!_fxPower || !_fx.IsNativeReady) return;
+                        _fx.NotifyDeviceChanged();
+                        _fx.SetPower(true);
+                        _fx.SwitchOutputAndPreset(targetDev.Id, targetDev.FriendlyName, _fxPreset, true);
+                        _fx.Tick();
+                        if (applySavedVol) _audio.SetMasterVolumePercent(targetVol);
+                        Logger.Write("引擎软重启复活完成 -> 当前输出=" + _fx.GetSelectedOutputName());
+                    }
+                    catch { }
+                };
+                _powerBounceTimer.Start();
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 2 秒轻量音频链路看门狗：检测 HDMI/DP 显示器音响息屏漂移、虚拟声卡脱离或流丢失，自动静默重连。
+        /// </summary>
+        private void CheckAudioLinkHealth()
+        {
+            if (!_fx.IsNativeReady || !_fxPower) return;
+            if (string.IsNullOrEmpty(_activeDeviceId)) return;
+
+            DateTime now = DateTime.UtcNow;
+            if ((now - _lastSwitchUtc).TotalSeconds < 2.2) return;
+            if ((now - _lastAutoHealUtc).TotalSeconds < 4.5) return;
+
+            var activeDev = FindDeviceById(_activeDeviceId);
+            if (activeDev == null) return;
+
+            string engOutId = _fx.GetSelectedOutputId();
+            string sysDefId = _audio.GetDefaultRenderDeviceId();
+            string fxVirtId = _audio.FindFxSoundVirtualDeviceId();
+
+            bool engineMismatch = string.IsNullOrEmpty(engOutId) ||
+                !string.Equals(engOutId, activeDev.Id, StringComparison.OrdinalIgnoreCase);
+            bool sysDefaultStolen = !string.IsNullOrEmpty(fxVirtId) &&
+                !string.IsNullOrEmpty(sysDefId) &&
+                !string.Equals(sysDefId, fxVirtId, StringComparison.OrdinalIgnoreCase);
+
+            if (engineMismatch || sysDefaultStolen)
+            {
+                _lastAutoHealUtc = now;
+                Logger.Write("看门狗检测到音频链路脱离(引擎错位=" + engineMismatch + ", 默认口被抢=" + sysDefaultStolen + ") -> 自动静默重连 " + activeDev.FriendlyName);
+                SwitchToDevice(activeDev, true, true, true);
+                if (Visibility == Visibility.Visible && !_fullscreenSleeping && !_isMiniMode)
+                {
+                    ShowToast("已自动重连 " + activeDev.ShortName);
+                }
+            }
         }
 
         private string GetEffectiveGamePreset()
@@ -3774,6 +4367,7 @@ namespace AudioWidgetPro
                 return;
             }
             _fxNameRowOpen = true;
+            Win11Native.ApplyToolWindowStyle(_hwnd, false);
             _fxNameRow.Visibility = Visibility.Visible;
             ResetDeleteConfirmState();
 
@@ -3807,6 +4401,7 @@ namespace AudioWidgetPro
         private void CloseInlinePresetNameRow()
         {
             _fxNameRowOpen = false;
+            ApplyDesktopZOrder();
             if (_fxNameRow != null) _fxNameRow.Visibility = Visibility.Collapsed;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
             {
@@ -4482,7 +5077,7 @@ namespace AudioWidgetPro
                 StyleAccentChip(_setCurrentAsDefaultBtn, curIsDef, accBg, darkTxt, normalBg, normalFg);
             }
 
-            _topMostBtn.Content = new TextBlock { Text = _cfg.TopMost ? "置顶:开" : "置顶:关", FontFamily = UiFont, FontSize = 11, FontWeight = FontWeights.Normal };
+            _topMostBtn.Content = new TextBlock { Text = _cfg.TopMost ? "置顶:开" : "贴桌面", FontFamily = UiFont, FontSize = 11, FontWeight = FontWeights.Normal };
             _topMostBtn.Background = _cfg.TopMost ? accBg : normalBg;
             _topMostBtn.Foreground = _cfg.TopMost ? darkTxt : normalFg;
         }
@@ -5128,6 +5723,11 @@ namespace AudioWidgetPro
                 _cachedFullscreenState = Win11Native.IsFullscreenGameRunning();
             }
             bool fullScreen = _cachedFullscreenState;
+            if (fullScreen && !_wasFullscreenPrev && !_cfg.TopMost)
+            {
+                Win11Native.SendToDesktopBottom(_hwnd);
+            }
+            _wasFullscreenPrev = fullScreen;
             _fullscreenSleeping = fullScreen;
 
             RefreshPerProcessPeaksIfDue(false);
@@ -5311,6 +5911,9 @@ namespace AudioWidgetPro
                     UpdateMicVisual();
                 }
 
+                // 音频链路看门狗：自动检测并自愈 HDMI/DP 音响掉线漂移
+                CheckAudioLinkHealth();
+
                 // 壁纸与游戏检测每 2 个周期（4s）查一次，大幅减少注册表与进程快照开销
                 if ((_syncTickCount % 2) == 0)
                 {
@@ -5435,6 +6038,7 @@ namespace AudioWidgetPro
             {
                 _mediaSessions.Clear();
                 _lockedSessionId = null;
+                UpdateMiniVisuals();
                 if (_mediaBox.Visibility != Visibility.Collapsed)
                 {
                     _mediaBox.Visibility = Visibility.Collapsed;
@@ -5592,25 +6196,70 @@ namespace AudioWidgetPro
             {
                 var prevIds = new HashSet<string>(_realDevices.Select(d => d.Id), StringComparer.OrdinalIgnoreCase);
                 RefreshDeviceMapFast();
+                _fx.NotifyDeviceChanged();
+
+                // 1) 若之前因显示器熄屏/拔线被迫临时切走的音响重新上线 -> 延迟 850ms 稳态后自动无缝切回！
+                if (!string.IsNullOrEmpty(_autoFallbackFromDeviceId))
+                {
+                    var returned = FindDeviceById(_autoFallbackFromDeviceId);
+                    if (returned != null)
+                    {
+                        string retId = returned.Id;
+                        string retName = returned.ShortName;
+                        Logger.Write("原设备重新上线，准备自动回归 -> " + returned.FriendlyName);
+                        if (_returnOnlineTimer != null) _returnOnlineTimer.Stop();
+                        _returnOnlineTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(850) };
+                        _returnOnlineTimer.Tick += delegate
+                        {
+                            _returnOnlineTimer.Stop();
+                            _returnOnlineTimer = null;
+                            RefreshDeviceMapFast();
+                            var devNow = FindDeviceById(retId);
+                            if (devNow != null && string.Equals(_autoFallbackFromDeviceId, retId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _autoFallbackFromDeviceId = "";
+                                SwitchToDevice(devNow, true, false, true);
+                                if (!_isMiniMode) ShowToast(retName + " 已重新连入并自动切回");
+                            }
+                        };
+                        _returnOnlineTimer.Start();
+                        UpdateTilesVisual();
+                        RefreshDrawerControls();
+                        return;
+                    }
+                }
 
                 foreach (var d in _realDevices)
                 {
                     if (!prevIds.Contains(d.Id))
                     {
-                        ShowToast("新音频设备已连入：" + d.ShortName);
+                        if (!_isMiniMode) ShowToast("新音频设备已连入：" + d.ShortName);
                         break;
                     }
                 }
+
+                // 2) 若当前正在用的设备突然离线 -> 记下原设备以便回归，并临时切到备用设备
                 if (!string.IsNullOrEmpty(_activeDeviceId) && FindDeviceById(_activeDeviceId) == null)
                 {
+                    string lostId = _activeDeviceId;
                     var fallback = FindDefaultDevice();
+                    if (fallback == null && _realDevices.Count > 0) fallback = _realDevices[0];
                     if (fallback != null)
                     {
-                        ShowToast("当前设备已断开，自动切回 " + fallback.ShortName);
-                        SwitchToDevice(fallback, false, false);
+                        if (string.IsNullOrEmpty(_autoFallbackFromDeviceId))
+                        {
+                            _autoFallbackFromDeviceId = lostId;
+                        }
+                        if (!_isMiniMode) ShowToast("当前设备暂时断开，先切至 " + fallback.ShortName);
+                        SwitchToDevice(fallback, true, false, true);
                     }
                 }
-                _fx.NotifyDeviceChanged();
+                else if (!string.IsNullOrEmpty(_activeDeviceId))
+                {
+                    // 3) 即使设备仍在列表中（如 HDMI 热重握），也顺手检查一次引擎是否脱节
+                    CheckAudioLinkHealth();
+                }
+
                 UpdateTilesVisual();
                 RefreshDrawerControls();
             }));
@@ -5728,8 +6377,9 @@ namespace AudioWidgetPro
         private void DockToRightCenter()
         {
             var wa = SystemParameters.WorkArea;
-            double visH = _rootBorder.ActualHeight > 100 ? _rootBorder.ActualHeight : 360;
-            Left = wa.Right - CardWidth - ShadowPad - 10;
+            double curW = _isMiniMode ? MiniWidth : CardWidth;
+            double visH = _rootBorder.ActualHeight > 30 ? _rootBorder.ActualHeight : (_isMiniMode ? 44 : 360);
+            Left = wa.Right - curW - ShadowPad - 10;
             Top = Math.Max(wa.Top - ShadowPad + 10, wa.Top + (wa.Height - visH) / 2.0 - ShadowPad);
             _cfg.HasPosition = true;
             _cfg.X = Left;
@@ -5763,8 +6413,8 @@ namespace AudioWidgetPro
             try
             {
                 var wa = SystemParameters.WorkArea;
-                double visW = _rootBorder.ActualWidth > 50 ? _rootBorder.ActualWidth : CardWidth;
-                double visH = _rootBorder.ActualHeight > 50 ? _rootBorder.ActualHeight : 360;
+                double visW = _rootBorder.ActualWidth > 50 ? _rootBorder.ActualWidth : (_isMiniMode ? MiniWidth : CardWidth);
+                double visH = _rootBorder.ActualHeight > 30 ? _rootBorder.ActualHeight : (_isMiniMode ? 44 : 360);
 
                 double vx = Left + ShadowPad;
                 double vy = Top + ShadowPad;
@@ -5796,8 +6446,8 @@ namespace AudioWidgetPro
         private void ClampIntoWorkingArea()
         {
             var wa = SystemParameters.WorkArea;
-            double visW = _rootBorder.ActualWidth > 50 ? _rootBorder.ActualWidth : CardWidth;
-            double visH = _rootBorder.ActualHeight > 50 ? _rootBorder.ActualHeight : 360;
+            double visW = _rootBorder.ActualWidth > 50 ? _rootBorder.ActualWidth : (_isMiniMode ? MiniWidth : CardWidth);
+            double visH = _rootBorder.ActualHeight > 30 ? _rootBorder.ActualHeight : (_isMiniMode ? 44 : 360);
             double vx = Left + ShadowPad;
             double vy = Top + ShadowPad;
 
@@ -5813,7 +6463,7 @@ namespace AudioWidgetPro
         private void SetupTrayIcon()
         {
             _trayIcon = new WinForms.NotifyIcon();
-            _trayIcon.Text = "AudioWidget Pro v3.1 · 通用液态玻璃音频中控";
+            _trayIcon.Text = "AudioWidget Pro v3.3 · 通用液态玻璃音频中控";
             _trayIcon.Icon = CreateTrayGlyphIcon();
             _trayIcon.Visible = true;
 
@@ -5821,7 +6471,19 @@ namespace AudioWidgetPro
             menu.Opening += delegate
             {
                 menu.Items.Clear();
-                menu.Items.Add("显示 / 提到前面", null, delegate { Dispatcher.Invoke(new Action(delegate { Show(); Activate(); })); });
+                menu.Items.Add("显示 / 刷新桌面位置", null, delegate
+                {
+                    Dispatcher.Invoke(new Action(delegate
+                    {
+                        Show();
+                        if (_cfg.TopMost) Activate();
+                        else Win11Native.SendToDesktopBottom(_hwnd);
+                    }));
+                });
+                menu.Items.Add(_isMiniMode ? "展开完整音频卡片" : "折叠为袖珍悬浮岛", null, delegate
+                {
+                    Dispatcher.Invoke(new Action(delegate { SetMiniMode(!_isMiniMode, true); }));
+                });
                 menu.Items.Add("-");
                 foreach (var d in _realDevices)
                 {
@@ -5869,7 +6531,15 @@ namespace AudioWidgetPro
             };
 
             _trayIcon.ContextMenuStrip = menu;
-            _trayIcon.DoubleClick += delegate { Dispatcher.Invoke(new Action(delegate { Show(); Activate(); })); };
+            _trayIcon.DoubleClick += delegate
+            {
+                Dispatcher.Invoke(new Action(delegate
+                {
+                    Show();
+                    if (_cfg.TopMost) Activate();
+                    else Win11Native.SendToDesktopBottom(_hwnd);
+                }));
+            };
         }
 
         private Drawing.Icon CreateTrayGlyphIcon()
@@ -5903,6 +6573,14 @@ namespace AudioWidgetPro
             try { _syncTimer.Stop(); } catch { }
             try { if (_bgTimer != null) _bgTimer.Stop(); } catch { }
             try { if (_bootTimer != null) _bootTimer.Stop(); } catch { }
+            try { if (_wakeHealTimer != null) _wakeHealTimer.Stop(); } catch { }
+            try { if (_returnOnlineTimer != null) _returnOnlineTimer.Stop(); } catch { }
+            try { if (_powerBounceTimer != null) _powerBounceTimer.Stop(); } catch { }
+            try { if (_postSwitchTimer != null) _postSwitchTimer.Stop(); } catch { }
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged; } catch { }
+            try { Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemSessionSwitch; } catch { }
+            try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnSystemDisplaySettingsChanged; } catch { }
+            try { if (_hwndSource != null) _hwndSource.RemoveHook(WndProc); } catch { }
             try { _fx.Shutdown(); } catch { }
             try { _audio.Dispose(); } catch { }
             try
@@ -5914,7 +6592,7 @@ namespace AudioWidgetPro
                 }
             }
             catch { }
-            Logger.Write("===== AudioWidget Pro v3.0 退出 PID=" + Process.GetCurrentProcess().Id + " =====");
+            Logger.Write("===== AudioWidget Pro v3.3.0 退出 PID=" + Process.GetCurrentProcess().Id + " =====");
         }
     }
 }

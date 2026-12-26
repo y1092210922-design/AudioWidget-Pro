@@ -1,8 +1,8 @@
 # AudioWidget Pro
 
-轻量、通透的 Windows 液态玻璃桌面音频控制台——集**多设备一键切换、分应用混音、多音源轮播控制、内置原生 FxSound 音效引擎与独家「瓦」FPS 听声辨位预设**于一体。
+基于 **Tauri 2.0 + Rust 原生后端**重构的 Windows Apple iOS 26 液态玻璃桌面音频控制台——集**多设备一键切换、分应用混音、多音源轮播控制、内置原生 FxSound 音效引擎、独家「瓦」FPS 听声辨位预设、精准后台清理与 214×44 px 悬浮岛**于一体。
 
-> 实测常驻私有内存约 **20–25 MB**，待机 CPU **< 0.2%**（任务管理器显示 0%），单文件 `.exe` 仅 **261 KB**，不依赖 Electron 或额外运行库，解压即用。
+> **v4.0.0 架构全面升级**：Rust 原生 FFI 接管 CoreAudio / WinRT SMTC / `FxEngine.dll` / Win32 桌面贴底（Rust 主进程常驻私有内存仅 **2–18 MB**），单文件 `.exe` 约 **7.3 MB**，直接复用 Windows 10/11 系统自带 WebView2，解压即用，100% 兼容旧版配置；仓库同时保留 `src/` 下的经典 WPF（261 KB）源码。
 
 ![AudioWidget Pro 多场景预览](./docs/preview-hero.png)
 
@@ -10,10 +10,10 @@
 
 ## 核心特性
 
-### 1. Apple Liquid Glass 液态玻璃视觉
-- 基于桌面壁纸像素级坐标实时折射 + GPU `BitmapCache` 缓存高斯模糊，支持 **水晶 / 液态玻璃 / 深雾** 3 种质感与「底板浓度」「磨砂模糊」独立双滑块；
-- 默认 **纯晶无色（Clear Vision）** 视觉，内置 5 套克制色盘（纯晶白 / 鎏金香槟 / 祖母绿 / 勃艮第红宝 / 冰川铂蓝），同时支持自动提取壁纸主色并随换壁纸实时更新；
-- 极简同心圆胶囊音量条，支持拖拽与整卡滚轮微调；Per-Monitor V2 高清 DPI 适配。
+### 1. Apple iOS 26 Liquid Glass 液态玻璃视觉（v4.0 全新光学重构）
+- **1:1 真实桌面壁纸实时折射 + 四边 22px 柔和光学边缘折光**：通过纯 CSS 多层渐变羽化与壁纸物理坐标同步，彻底消除边缘硬切线；支持 **水晶 / 液态玻璃 / 深雾** 3 种质感，以及「底板浓度」「磨砂模糊」「边缘折光」三独立滑块；
+- 默认 **纯晶无色（Clear Vision）** 视觉，内置 5 套克制高定色盘（纯晶白 / 鎏金香槟 / 祖母绿 / 勃艮第红宝 / 冰川铂蓝）+ 自动提取壁纸 4 色宝石调色盘并随换壁纸自动刷新，支持深色/浅色基底切换；
+- GPU 合成 **双轴弹簧动画 + 零闪动透明画布**：固定透明画布配合 20ms Win32 光标穿透守卫（`WS_EX_TRANSPARENT`），悬浮岛与主卡展开/收起丝滑零闪烁，卡片外透明区域完全鼠标穿透不影响桌面点击。
 
 ![跨壁纸自适应液态玻璃与外观实验室](./docs/preview-themes.png)
 
@@ -53,6 +53,12 @@
 
 ## 更新日志（Changelog）
 
+### v4.0.0（2026-12-26）— Tauri 2.0 + Rust 原生全面重构
+- **Tauri 2.0 + Rust 原生引擎**：将 CoreAudio（含 `IPolicyConfig` 全角色切换与分应用混音）、WinRT SMTC（独立 MTA 线程 + 1200ms 超时护盾）、`FxEngine.dll`（`libloading` 22 项 C ABI 直连）、Win32 后台残留扫描与桌面贴底全部用 Rust 重写，100% 兼容旧版 `%APPDATA%\AudioSwitch\widget-pro.json` 配置；
+- **Apple iOS 26 液态玻璃视觉升级**：升级为 1:1 桌面壁纸真实光学折射 + 22px 四边渐变羽化柔和边缘折光，新增「边缘折光」独立滑块，边缘过渡自然无生硬折线；
+- **零闪动双轴弹簧悬浮岛**：采用固定 `328×720` 透明画布 + 纯 CSS GPU 弹簧过渡 + 20ms Win32 `GetCursorPos` 动态鼠标穿透（`WS_EX_TRANSPARENT`），彻底消除收起/展开悬浮岛时的 DWM 闪屏与桌面遮挡；
+- **完整全功能迁移**：完整保留 14 套内置预设（含独家「瓦」FPS 听声辨位曲线）、10 段真实 FFT 频谱、自定义 `.fac` 预设与管理、自定义游戏模式与伴侣程序联动、手动后台残留清理、HDMI/DP 断线自愈看门狗与系统托盘菜单。
+
 ### v3.3.0（2026-12-23）
 - **新增「极致袖珍悬浮岛」Mini 折叠模式（`214 × 44 px`）**：点击顶栏 `⌃` 或双击顶栏一键收起为苹果液态玻璃单行药丸，贴右边缘锚定伸缩不跳位，保留设备循环切换（右键全设备菜单）、滚轮调音/一键静音、媒体播/停与游戏模式快捷键，并持久化折叠状态；
 - **彻底修复全屏 / 游戏时卡片自动弹顶问题**：采用 `WM_WINDOWPOSCHANGING` 拦截 + `HWND_BOTTOM` 死锁桌面底层 + `WM_MOUSEACTIVATE (MA_NOACTIVATE)` 不抢前台焦点 + 防 `Win + D` 移出屏幕，外观页默认「贴桌面」且可随时切回「置顶:开」；
@@ -73,9 +79,9 @@
 
 ## 快速使用（推荐）
 
-前往右侧 **[Releases](../../releases)** 下载最新 `AudioWidgetPro-v3.3.0-win64-portable.zip`：
+前往右侧 **[Releases](../../releases)** 下载最新 `AudioWidgetPro-v4.0.0-win64-portable.zip`：
 
-1. 解压到任意文件夹，直接双击 **`AudioWidgetPro.exe`** 即可使用（Windows 10 / 11 64 位免安装）；
+1. 解压到任意文件夹，直接双击 **`AudioWidgetPro.exe`** 即可使用（Windows 10 / 11 64 位免安装，复用系统自带 WebView2）；
 2. **（可选）解锁内置音效 & 「瓦」FPS 预设**：进入 `Driver\` 文件夹，右键以管理员身份运行 `安装虚拟声卡驱动_管理员运行.bat`，完成后重启卡片即可；
 3. **（可选）开机自启**：双击目录里的 `设为开机自启.bat`（无需管理员权限，再次双击即可取消）。
 
@@ -83,8 +89,18 @@
 
 ## 从源码构建
 
-### 1. 编译 C# 主程序（Windows 自带环境，无需安装 Visual Studio）
-Windows 10 / 11 自带 `.NET Framework 4.8` 编译器（`csc.exe`），克隆仓库后直接执行：
+### 1. 编译 v4.0 主程序（Tauri 2.0 + Rust，零 `node_modules`）
+需要 Rust 工具链（`rustc` / `cargo`）与 Visual Studio Build Tools（MSVC），前端直接以静态资源内嵌（`frontendDist: "../ui"`），无需安装 npm 依赖：
+
+```powershell
+cd v4-tauri\src-tauri
+cargo build --release
+```
+
+产物输出至 `v4-tauri\src-tauri\target\release\audiowidget-pro-v4.exe`（可重命名为 `AudioWidgetPro.exe` 并与 `FxEngine.dll`、`Presets\BuiltIn\` 放在同目录运行）。
+
+### 2. 编译经典版 WPF 主程序（C#，Windows 自带环境）
+如需构建超轻量（261 KB）经典 WPF 版，Windows 10 / 11 自带 `.NET Framework 4.8` 编译器（`csc.exe`），克隆仓库后直接执行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
@@ -92,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 产物输出至 `dist\AudioWidgetPro.exe`。
 
-### 2. 编译原生音频引擎 `FxEngine.dll`（可选）
+### 3. 编译原生音频引擎 `FxEngine.dll`（可选）
 如需重新编译 `native\FxEngine.cpp`，准备 Visual Studio 2022 Build Tools（C++ 桌面工具集）并拉取上游源码：
 
 ```powershell
@@ -108,7 +124,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build_fxengine.ps1
 
 ```text
 AudioWidget-Pro/
-├── src/                        # WPF + Win32 CoreAudio + SMTC 主程序源码 (C#)
+├── v4-tauri/                   # v4.0 Tauri 2.0 + Rust 主程序（当前发布版）
+│   ├── ui/                     # 纯原生 HTML/CSS/JS Apple Liquid Glass 前端（零构建依赖）
+│   │   ├── index.html          # 主卡、悬浮岛与 4 栏抽屉结构
+│   │   ├── style.css           # 22px 羽化光学边缘折光、液态玻璃与弹簧动画
+│   │   └── app.js              # Tauri IPC 状态同步、FFT 频谱、EQ 与外观实验室
+│   └── src-tauri/              # Rust 原生后端
+│       ├── src/main.rs         # 非阻塞启动、120ms DSP 节拍、2s 自愈看门狗与托盘
+│       ├── src/core_audio.rs   # Windows CoreAudio COM 设备切换、分应用混音与电平
+│       ├── src/fx_engine.rs    # FxEngine.dll FFI 直连与 14 套预设/.fac 管理
+│       ├── src/smtc.rs         # 独立 MTA WinRT SMTC 媒体捕获与防卡死护盾
+│       ├── src/bg_hunter.rs    # 纯 Win32 后台残留扫描、进程树保护与伴侣联动
+│       ├── src/desktop_win.rs  # HWND_BOTTOM 贴底、20ms 鼠标穿透与壁纸取色
+│       └── src/config.rs       # 100% 兼容旧版的 JSON 配置持久化与日志
+├── src/                        # 经典版 WPF + Win32 主程序源码 (C#, v3.3.0)
 │   ├── Program.cs              # 入口与单实例管理
 │   ├── MainWindow.cs           # 液态玻璃主界面、动态设备磁贴、频谱与折叠精调舱
 │   ├── CoreAudioEngine.cs      # Windows CoreAudio 设备枚举/切换/分应用混音/电平缓存
@@ -122,7 +151,7 @@ AudioWidget-Pro/
 │   ├── FxEngine.cpp            # 封装 fxsound2/fxsound-app (DfxDsp + AudioPassthru)
 │   └── build_fxengine.ps1      # MSVC 静态编译脚本
 ├── presets/BuiltIn/            # 13 套官方预设 + 独家「瓦」FPS 听声辨位预设 (.fac)
-├── build.ps1                   # 零外部依赖一键编译脚本
+├── build.ps1                   # 经典 WPF 版一键编译脚本
 ├── LICENSE                     # GNU AGPL-3.0
 └── THIRD_PARTY_NOTICES.md      # 第三方开源致谢声明
 ```

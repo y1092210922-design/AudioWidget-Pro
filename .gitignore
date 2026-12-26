@@ -2,6 +2,8 @@
 dist/
 release/
 native/build/
+v4-tauri/src-tauri/target/
+v4-tauri/dist-release/
 *.exe
 *.dll
 *.lib
